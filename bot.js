@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r156-2026-12-02-plan-map'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r157-2026-12-02-teamlist-split'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 // Cutting a name with slice() can split an emoji / fancy letter in half. Telegram then refuses the text
 // ("text must be encoded in UTF-8"). Clean every outgoing text and caption once, here.
@@ -14396,8 +14396,24 @@ bot.command(['endtour', 'canceltour'], async (ctx) => {
 });
 bot.command(['teamlist', 'teams', 'tlist'], async (ctx) => {
   if (!isGroup(ctx)) return;
-  const t = await activeTour(ctx.chat.id);
-  return ctx.reply(t ? await tourText(t) : 'No tournament here. An admin can start one with /tournament.', trep(ctx));
+  try {
+    const t = await activeTour(ctx.chat.id);
+    if (!t) return ctx.reply('No tournament here. An admin can start one with /tournament.', trep(ctx));
+    const full = await tourText(t);
+    // Telegram limit is 4096 chars: split on team blocks so 18 full squads still send
+    const parts = full.split('</blockquote>').map((x, i, arr) => (i < arr.length - 1 ? x + '</blockquote>' : x));
+    let chunk = '';
+    const out = [];
+    for (const p of parts) {
+      if ((chunk + p).length > 3500 && chunk) { out.push(chunk); chunk = ''; }
+      chunk += p;
+    }
+    if (chunk.trim()) out.push(chunk);
+    for (let i = 0; i < out.length; i++) await ctx.reply(out[i].replace(/^\s+/, ''), i === 0 ? trep(ctx) : { parse_mode: 'HTML' });
+  } catch (e) {
+    console.error('teamlist:', e.message);
+    return ctx.reply('Could not load the team list right now. Please try again.').catch(() => {});
+  }
 });
 
 // panel buttons
