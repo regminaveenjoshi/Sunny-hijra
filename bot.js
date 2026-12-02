@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r162-2026-12-02-fixer-rest'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r164-2026-12-02-round2-postpone'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 // Cutting a name with slice() can split an emoji / fancy letter in half. Telegram then refuses the text
 // ("text must be encoded in UTF-8"). Clean every outgoing text and caption once, here.
@@ -15202,15 +15202,16 @@ const tourChats = (t) => [...new Set([Number(t.auction_chat_id || t.group_chat_i
 // the schedule is built by the organizer: newest match on top, results shown on the same line
 async function scheduleText(t) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
-  const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 ORDER BY no DESC`, [t.id])).rows;
-  let s = `📅 <b>SCHEDULE</b> · ${escapeHtml(t.name)}\n\n`;
+  const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 ORDER BY no`, [t.id])).rows;
+  let s = `🏆 <b>SCHEDULE</b> · ${escapeHtml(t.name)}\n\n`;
   if (!fx.length) return s + 'No match is scheduled yet. The organizer will add matches here.';
+  const lines = [];
   for (const f of fx) {
-    const res = f.status === 'done' ? (f.winner ? `  ✅ ${escapeHtml(capName(caps, f.winner))} won` : '  🤝 tied') : f.status === 'postponed' ? '  🕒 postponed · date to be announced' : f.pdate ? `  ⏳ ${escapeHtml(f.pdate)}` : '  ⏳ upcoming';
-    const stg = f.stage && f.stage !== 'league' ? ` · <i>${escapeHtml(KO_STAGES[f.stage] || f.stage)}</i>` : (f.grp ? ` · <i>Group ${escapeHtml(f.grp)}</i>` : '');
-    s += `<blockquote>#${f.no}${stg}  <b>${escapeHtml(capName(caps, f.t1))}</b> vs <b>${escapeHtml(capName(caps, f.t2))}</b>${res}</blockquote>`;
+    const res = f.status === 'done' ? (f.winner ? `  ✅ <b>${escapeHtml(capName(caps, f.winner))}</b> won` : '  🤝 tied') : f.status === 'postponed' ? '  ⚠ postponed' : '';
+    const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : (f.grp ? ` ${escapeHtml(f.grp)}` : '');
+    lines.push(`<b>#${f.no}</b>${stg} · ${escapeHtml(capName(caps, f.t1))} ⚔ ${escapeHtml(capName(caps, f.t2))}${f.pdate ? `  ⏳ ${escapeHtml(f.pdate)}` : ''}${res}`);
   }
-  return s + `<i>Play your match in any group. The result is linked automatically when it ends. If needed, the organizer can link it with /tlink &lt;no&gt; inside the match group.</i>`;
+  return s + lines.join('\n\n') + `\n\n<i>Play your match in any group. The result is linked automatically when it ends. If needed, the organizer can link it with /tlink &lt;no&gt; inside the match group.</i>`;
 }
 async function announceTeamsAndSchedule(tg, t) {
   const teams = await tourText(t);
@@ -15219,9 +15220,9 @@ async function announceTeamsAndSchedule(tg, t) {
   for (const c of caps) await tSay(tg, Number(c.telegram_id), `🏆 <b>${escapeHtml(t.name)}</b>\n${tTag(c)}, your team is ready. You will get a message here when the organizer schedules your match.`);
 }
 function splitBq(txt, max = 3600) {
-  const parts = String(txt).split('</blockquote>').map((x, i, a) => (i < a.length - 1 ? x + '</blockquote>' : x));
+  const parts = String(txt).split('\n\n');
   const out = []; let cur = '';
-  for (const p of parts) { if (cur && (cur + p).length > max) { out.push(cur); cur = ''; } cur += p; }
+  for (const p of parts) { if (cur && (cur + '\n\n' + p).length > max) { out.push(cur); cur = p; } else cur = cur ? cur + '\n\n' + p : p; }
   if (cur.trim()) out.push(cur);
   return out;
 }
@@ -15229,19 +15230,15 @@ async function myScheduleText(t, c) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   const id = Number(c.telegram_id);
   const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND (t1=$2 OR t2=$2) ORDER BY no`, [t.id, id])).rows;
-  let s = `📅 <b>MY MATCHES</b> · ${escapeHtml(tm(c))}\n<i>${escapeHtml(t.name)}</i>\n\n`;
+  let s = `📋 <b>MY MATCHES</b> · ${escapeHtml(tm(c))}\n<i>${escapeHtml(t.name)}</i>\n\n`;
   if (!fx.length) return s + 'No match is scheduled for your team yet.';
-  const upcoming = fx.filter((f) => f.status !== 'done'), done = fx.filter((f) => f.status === 'done');
-  const line = (f) => {
+  const lines = fx.map((f) => {
     const opp = Number(f.t1) === id ? f.t2 : f.t1;
-    const when = f.pdate ? `📆 ${escapeHtml(f.pdate)}` : '📆 date to be announced';
-    const stg = f.stage && f.stage !== 'league' ? ` · <i>${escapeHtml(KO_STAGES[f.stage] || f.stage)}</i>` : '';
-    const res = f.status === 'done' ? (f.winner ? (Number(f.winner) === id ? '  ✅ Won' : '  ❌ Lost') : '  🤝 Tied') : f.status === 'postponed' ? '  🕒 postponed' : '';
-    return `<blockquote>#${f.no}${stg}  vs <b>${escapeHtml(capName(caps, opp))}</b>\n${when}${res}</blockquote>`;
-  };
-  if (upcoming.length) s += `<b>Upcoming · ${upcoming.length}</b>\n` + upcoming.map(line).join('');
-  if (done.length) s += `\n<b>Played · ${done.length}</b>\n` + done.map(line).join('');
-  return s + '<i>Full tournament schedule: /schedule all</i>';
+    const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : '';
+    const res = f.status === 'done' ? (f.winner ? (Number(f.winner) === id ? '  ✅ Won' : '  ❌ Lost') : '  🤝 Tied') : f.status === 'postponed' ? '  ⚠ postponed' : '';
+    return `<b>#${f.no}</b>${stg} · ⚔ ${escapeHtml(capName(caps, opp))}  ⏳ ${f.pdate ? escapeHtml(f.pdate) : 'date to be announced'}${res}`;
+  });
+  return s + lines.join('\n\n') + '\n\n<i>Full tournament schedule: /schedule all</i>';
 }
 bot.command(['schedule', 'fixtures'], async (ctx) => {
   const wantAll = /^(all|full)\b/i.test(cmdArgs(ctx).trim());
@@ -15553,7 +15550,9 @@ bot.command(['fixer', 'fixtures_set', 'setfixtures'], async (ctx) => {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   const out = [], bad = [];
   const exists = async (a, b) => (await q(`SELECT 1 FROM tour_fixtures WHERE tid=$1 AND ((t1=$2 AND t2=$3) OR (t1=$3 AND t2=$2)) AND status IN ('pending','postponed') LIMIT 1`, [t.id, a, b])).rows.length > 0;
-  const dated = body.match(/^(?:all|league|roundrobin|rr)\b([\s\S]*)$/i);
+  const dated = body.match(/^(?:all|league|roundrobin|rr|round2|second|leg2)\b([\s\S]*)$/i);
+  const r2Only = /^(?:round2|second|leg2)\b/i.test(body);
+  if (r2Only && !String(dated && dated[1]).trim()) return ctx.reply('<b>ROUND 2</b>\nCreates the second match for every pair that has played (or is scheduled) once.\n<blockquote>/fixer round2 dec 20 perday 3</blockquote>Use the date when round 2 should start.', trep(ctx));
   const rest0 = dated ? dated[1] : '';
   let dateStart = null, dbl = false, firstPair = null, perDay = 0, matchTime = '';
   if (dated && rest0.trim()) {
@@ -15595,11 +15594,18 @@ bot.command(['fixer', 'fixtures_set', 'setfixtures'], async (ctx) => {
     const lastPlayed = new Map();
     const same = (m, a, b) => (m.a === a && m.b === b) || (m.a === b && m.b === a);
     let day = 0;
-    for (const leg of dbl ? [0, 1] : [0]) {
+    for (const leg of r2Only ? [1] : dbl ? [0, 1] : [0]) {
       const list = [];
       for (const pl of plans) for (const r of pl.rounds) for (const mm of r) list.push(leg ? { a: mm[1], b: mm[0], g: pl.g } : { a: mm[0], b: mm[1], g: pl.g });
       const remaining = [];
-      for (const m of list) { if (leg === 0 && await ever2(m.a, m.b)) { skipped++; continue; } remaining.push(m); }
+      for (const m of list) {
+        if (leg === 0 && await ever2(m.a, m.b)) { skipped++; continue; }
+        if (leg === 1 && r2Only) {
+          const cnt = (await q(`SELECT COUNT(*)::int AS c FROM tour_fixtures WHERE tid=$1 AND COALESCE(stage,'league')='league' AND ((t1=$2 AND t2=$3) OR (t1=$3 AND t2=$2))`, [t.id, m.a, m.b])).rows[0].c;
+          if (cnt >= 2) { skipped++; continue; }
+        }
+        remaining.push(m);
+      }
       const rem = new Map();
       for (const m of remaining) { rem.set(m.a, (rem.get(m.a) || 0) + 1); rem.set(m.b, (rem.get(m.b) || 0) + 1); }
       const fp = plans.find((p2) => p2.firstM);
@@ -16006,7 +16012,7 @@ bot.action(/^lt:(\d+)(?::([a-z])(\d*))?$/, async (ctx) => {
     const k = ctx.match[2] || 't';
     const pg = Number(ctx.match[3] || 0);
     let text;
-    if (k === 's') text = await scheduleText(t);
+    if (k === 's') { text = await scheduleText(t); if (text.length > 3800) text = text.slice(0, text.lastIndexOf('\n\n', 3700)) + '\n\n<i>List is long. Send /schedule all to see every match.</i>'; }
     else if (k === 'p') {
       const tb = await pointsTable(t);
       text = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}\n<i>Win = 2 points · tie = 1 point</i>\n\n` + (tb.length ? tb.map((r, i) => `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b></blockquote>`).join('') : 'No teams yet.');
@@ -16145,7 +16151,7 @@ bot.command(['postpone', 'postponed'], async (ctx) => {
   let date = cmdArgs(ctx).trim();
   if (!f) {
     const m = date.match(/^#?(\d{1,3})\b\s*(.*)$/);
-    if (!m) return ctx.reply(`${pe('warn')} Usage:\n<blockquote>/postpone — inside the group where the match is live\n/postpone &lt;match no&gt; [new date] — from the tournament group</blockquote>\nExample: /postpone 4 Sunday 8 PM\nIf you skip the date, set it later with /pdate &lt;match no&gt; &lt;date&gt;.`, trep(ctx));
+    if (!m) return ctx.reply(`${pe('warn')} <b>POSTPONE A MATCH</b>\n<blockquote>/postpone &lt;match no&gt; &lt;new date&gt;\nExample: /postpone 12 Sunday 14 Dec\n\n/postpone &lt;match no&gt;\nPostpones without a date. I will show the match number, then you set the date with /pdate &lt;match no&gt; &lt;date&gt;\n\n/postpone\nInside the group where the match is live: stops that match</blockquote>Find match numbers in /schedule all. To change only the date of a match that is not postponed, use /fixdate &lt;match no&gt; &lt;date&gt;.`, trep(ctx));
     f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status IN ('pending','postponed')`, [t.id, parseInt(m[1], 10)])).rows[0];
     if (!f) return ctx.reply(`${pe('no')} That match does not exist or is already finished.`, trep(ctx));
     date = m[2].trim();
@@ -16156,7 +16162,7 @@ bot.command(['postpone', 'postponed'], async (ctx) => {
   const vs = `<b>${escapeHtml(capName(caps, f.t1))}</b> ${pe('swords')} <b>${escapeHtml(capName(caps, f.t2))}</b>`;
   const stopped = await stopLiveMatch(t, f, `${pe('clock')} <b>This match is postponed by the organizer.</b>\nThe new date will be announced in the tournament group.`);
   await q(`UPDATE tour_fixtures SET status=$2, pdate=$3, match_id=NULL WHERE id=$1`, [f.id, date ? 'pending' : 'postponed', date || null]);
-  const text = `${pe('clock')} <b>MATCH POSTPONED · #${f.no}</b>\n<blockquote>${vs}</blockquote>` + (date ? `${pe('list')} New date: <b>${escapeHtml(date)}</b>` : `${pe('warn')} The new date is not set yet. The organizer must send /pdate ${f.no} &lt;date&gt;`) + (stopped ? '\nThe live match was stopped.' : '');
+  const text = `${pe('clock')} <b>MATCH POSTPONED · #${f.no}</b>\n<blockquote>${vs}</blockquote>` + (date ? `${pe('list')} New date: <b>${escapeHtml(date)}</b>` : `${pe('warn')} <b>The new date is not set yet.</b>\nHost: send the new date with <code>/pdate ${f.no} &lt;date&gt;</code>\nExample: <code>/pdate ${f.no} 14 Dec</code>`) + (stopped ? '\nThe live match was stopped.' : '');
   for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
   for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
   if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
