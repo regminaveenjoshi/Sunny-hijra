@@ -40,7 +40,10 @@ const pool = new Pool({
 });
 pool.on('error', (e) => console.error('pg pool error:', e.message));
 
-const BOT_VERSION = 'r152-2026-11-27-fast-refresh'; // shown by /testcard and in the logs so you can see which file is deployed
+// keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
+process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
+const BOT_VERSION = 'r155-2026-12-02-zero-rules'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 // Cutting a name with slice() can split an emoji / fancy letter in half. Telegram then refuses the text
 // ("text must be encoded in UTF-8"). Clean every outgoing text and caption once, here.
@@ -6990,6 +6993,38 @@ bot.hears(/^[0-6]$/, async (ctx) => {
         { parse_mode: 'HTML', reply_to_message_id: ctx.message.message_id, allow_sending_without_reply: true }
       );
       return;
+    }
+
+    // ── 0 (dot) rules ──
+    if (num === 0 && m.mode === 'solo') {
+      await ctx.telegram.sendMessage(ctx.chat.id, `🚫 ${htag(striker)} — <b>0 is not allowed in Solo mode!</b>\nType a number from <b>1–6</b>.`,
+        { parse_mode: 'HTML', reply_to_message_id: ctx.message.message_id, allow_sending_without_reply: true });
+      return;
+    }
+    if (num === 0 && m.mode !== 'solo') {
+      const zlim = m.mode === 'test' ? 3 : 2; // zeros in a row that are allowed; the next one is OUT
+      const { rows: lastD } = await q(
+        `SELECT bat_number, batsman_id FROM deliveries WHERE innings_id=$1 ORDER BY over_number DESC, ball_number DESC, id DESC LIMIT ${zlim}`, [inn.id]);
+      let streak = 0;
+      for (const r of lastD) { if (Number(r.bat_number) === 0 && Number(r.batsman_id) === Number(inn.striker_player_id)) streak++; else break; }
+      if (streak >= zlim) {
+        const claimZ = await q(`UPDATE pending_balls SET is_resolved=TRUE WHERE callback_token=$1 AND is_resolved=FALSE AND bowl_number IS NOT NULL`, [pend.callback_token]);
+        if (!claimZ.rowCount) return;
+        try {
+          await ctx.telegram.sendMessage(ctx.chat.id,
+            `🚫 <b>OUT!</b>\n${htag(striker)} played <b>0</b> ${zlim + 1} times in a row.\nToo many dot balls by choice means the batsman is out.`,
+            { parse_mode: 'HTML', reply_to_message_id: ctx.message.message_id, allow_sending_without_reply: true });
+          await resolveBall(ctx.telegram, m, inn, pend, Number(pend.bowl_number), ctx.message.message_id);
+        } catch (e) {
+          try { await q(`UPDATE pending_balls SET is_resolved=FALSE WHERE callback_token=$1 AND bowl_number IS NOT NULL`, [pend.callback_token]); } catch (_) {}
+          throw e;
+        }
+        return;
+      }
+      await ctx.telegram.sendMessage(ctx.chat.id,
+        `⚠️ <b>Warning ${streak + 1}/${zlim}</b>\n${htag(striker)} played <b>0</b>${streak ? ' again' : ''}. ` +
+        (streak + 1 >= zlim ? '<b>If you play 0 once more, you are OUT.</b>' : `You can play 0 only ${zlim} times in a row, the next one after that is OUT.`),
+        { parse_mode: 'HTML', reply_to_message_id: ctx.message.message_id, allow_sending_without_reply: true }).catch(() => {});
     }
 
     // ── Test powerplay / boundary limit ──
@@ -13968,7 +14003,7 @@ function startGrowthTicks() {
 const AUC_SET = 10; // players per set
 const tourAuc = new Map(); // tournament id -> live auction state
 const tourSetup = new Map(); // `${chat}:${user}` -> { tid, step }
-const tName = (r) => { const nm = r.name && !/^Player \d+$/.test(r.name) ? r.name : ''; return String(nm || (r.username ? '@' + r.username : r.name || 'Player')).slice(0, 24); };
+const tName = (r) => { const nm = r.name && !/^Player \d+$/.test(r.name) ? r.name : ''; return String(nm || (r.username ? '@' + r.username : r.name || 'Player')).slice(0, 40); };
 const tTag = (r) => `<a href="tg://user?id=${Number(r.telegram_id)}">${escapeHtml(tName(r))}</a>`;
 const fullName = (u) => [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
 const trep = (ctx) => ({ parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true });
@@ -14024,6 +14059,24 @@ async function refreshTourNames(tg, chatId, t) {
     }
   };
   for (let i = 0; i < rows.length; i += 10) await Promise.all(rows.slice(i, i + 10).map(one)); // 10 at a time
+  // people who are in none of these chats: use the name saved from matches they played or from earlier tournaments
+  try {
+    const { rows: miss } = await q(`SELECT tp.telegram_id FROM tournament_players tp LEFT JOIN users u ON u.telegram_id=tp.telegram_id
+        WHERE tp.tid=$1 AND (tp.name IS NULL OR tp.name ~ '^Player [0-9]+$' OR tp.name ~ '^[0-9]+$') AND COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), '') = ''`, [t.id]);
+    if (miss.length) {
+      const ids = miss.map((r) => r.telegram_id);
+      const { rows: src } = await q(`SELECT DISTINCT ON (telegram_id) telegram_id, first_name, last_name, username FROM (
+          SELECT telegram_id, first_name, last_name, username FROM match_players WHERE telegram_id = ANY($1::bigint[]) AND COALESCE(first_name,'') <> ''
+          UNION ALL
+          SELECT telegram_id, name AS first_name, NULL AS last_name, username FROM tournament_players WHERE telegram_id = ANY($1::bigint[]) AND tid <> $2 AND COALESCE(name,'') <> '' AND name !~ '^Player [0-9]+$') z`, [ids, t.id]);
+      for (const r of src) {
+        const full = [r.first_name, r.last_name].filter(Boolean).join(' ').trim();
+        if (!full) continue;
+        const up = await q(`UPDATE tournament_players SET name=$3, username=COALESCE(username, $4) WHERE tid=$1 AND telegram_id=$2`, [t.id, r.telegram_id, full, r.username || null]);
+        if (up.rowCount) changed++;
+      }
+    }
+  } catch (e) { console.error('refresh fallback:', e.message); }
   return changed;
 }
 bot.command('refreshnames', async (ctx) => {
@@ -14850,6 +14903,7 @@ bot.command(['sqplayer', 'sqplayers'], async (ctx) => {
     const want = String(tk.rest || '').trim();
     if (want) { const one = await findTeam(t, want); caps = one ? [one] : []; }
     if (!caps.length) return ctx.reply(want ? 'Team not found.' : 'This tournament has no teams yet.');
+    const fullNm = (p) => (p.name && !/^Player \d+$/.test(p.name) ? p.name : (p.username ? '@' + p.username : (p.name || 'Player')));
     const L = '\u200E'; // keeps right-to-left names from scrambling the line
     const contact = (p) => `${p.username ? `<code>@${escapeHtml(p.username)}</code>` : '<i>no username</i>'}  ·  <code>${p.telegram_id}</code>`;
     const chat = ctx.chat.id;
@@ -14859,10 +14913,10 @@ bot.command(['sqplayer', 'sqplayers'], async (ctx) => {
       const bar = '━━━━━━━━━━━━━━━━━━';
       let s = `🏆 <b>${c.team_no || '-'} · ${escapeHtml(tm(c)).toUpperCase()}</b>\n${bar}\n` +
         `🏷 Team name: <code>${escapeHtml(tm(c))}</code>\n\n` +
-        `<blockquote>👑 <b>Captain</b>\n${L}${escapeHtml(tName(c))}\n${contact(c)}` +
-        (vc ? `\n\n🎖 <b>Vice Captain</b>\n${L}${escapeHtml(tName(vc))}\n${contact(vc)}` : '\n\n🎖 <b>Vice Captain</b>\n<i>not set</i>') + `</blockquote>\n` +
+        `<blockquote>👑 <b>Captain</b>\n${L}${escapeHtml(fullNm(c))}\n${contact(c)}` +
+        (vc ? `\n\n🎖 <b>Vice Captain</b>\n${L}${escapeHtml(fullNm(vc))}\n${contact(vc)}` : '\n\n🎖 <b>Vice Captain</b>\n<i>not set</i>') + `</blockquote>\n` +
         `<blockquote>👥 <b>Squad</b>  ·  ${sq.length} player${sq.length === 1 ? '' : 's'}` +
-        (sq.length ? '\n' + sq.map((p, i) => `\n<b>${i + 1}.</b> ${L}${escapeHtml(tName(p))}\n      ${contact(p)}`).join('\n') : '\n<i>No players yet</i>') + `</blockquote>`;
+        (sq.length ? '\n' + sq.map((p, i) => `\n<b>${i + 1}.</b> ${L}${escapeHtml(fullNm(p))}\n      ${contact(p)}`).join('\n') : '\n<i>No players yet</i>') + `</blockquote>`;
       if (sq.length) s += `\n📋 <b>Copy to add again</b>\n<code>/sq ${escapeHtml(tm(c))} ${sq.map((p) => p.telegram_id).join(' ')}</code>`;
       await ctx.telegram.sendMessage(chat, s, { parse_mode: 'HTML' }).catch((e) => console.error('sqplayer:', e.message));
       await new Promise((r) => setTimeout(r, 700));
@@ -15090,7 +15144,8 @@ async function scheduleText(t) {
   if (!fx.length) return s + 'No match is scheduled yet. The organizer will add matches here.';
   for (const f of fx) {
     const res = f.status === 'done' ? (f.winner ? `  ✅ ${escapeHtml(capName(caps, f.winner))} won` : '  🤝 tied') : f.status === 'postponed' ? '  🕒 postponed · date to be announced' : f.pdate ? `  ⏳ ${escapeHtml(f.pdate)}` : '  ⏳ upcoming';
-    s += `<blockquote>#${f.no}  <b>${escapeHtml(capName(caps, f.t1))}</b> vs <b>${escapeHtml(capName(caps, f.t2))}</b>${res}</blockquote>`;
+    const stg = f.stage && f.stage !== 'league' ? ` · <i>${escapeHtml(KO_STAGES[f.stage] || f.stage)}</i>` : (f.grp ? ` · <i>Group ${escapeHtml(f.grp)}</i>` : '');
+    s += `<blockquote>#${f.no}${stg}  <b>${escapeHtml(capName(caps, f.t1))}</b> vs <b>${escapeHtml(capName(caps, f.t2))}</b>${res}</blockquote>`;
   }
   return s + `<i>Play your match in any group. The result is linked automatically when it ends. If needed, the organizer can link it with /tlink &lt;no&gt; inside the match group.</i>`;
 }
@@ -15957,8 +16012,13 @@ bot.command(['points', 'ptable', 'standings'], async (ctx) => {
   if (!isGroup(ctx)) return;
   const t = await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0];
   if (!t) return ctx.reply('There is no tournament here.', trep(ctx));
-  const tb = await pointsTable(t);
-  let s = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}\n<i>Win = 2 points · tie = 1 point</i>\n\n`;
+  const arg = cmdArgs(ctx).toLowerCase().trim();
+  let tb, label = '';
+  if (/^(super12|s12)$/.test(arg)) { tb = await stageTable(t, 's12'); label = ' · Super 12'; }
+  else if (/^(super6|s6)$/.test(arg)) { tb = await stageTable(t, 's6'); label = ' · Super 6'; }
+  else if (/^[a-h]$/.test(arg)) { tb = await stageTable(t, 'league', arg.toUpperCase()); label = ' · Group ' + arg.toUpperCase(); }
+  else tb = await pointsTable(t);
+  let s = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}${label}\n<i>Win = 2 points · tie = 1 point</i>\n\n`;
   tb.forEach((r, i) => { s += `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b></blockquote>`; });
   return ctx.reply(s, trep(ctx));
 });
@@ -16131,8 +16191,9 @@ async function initR90() {
   await q(`ALTER TABLE tournament_players ADD COLUMN IF NOT EXISTS logo_id TEXT`);
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'league'`);
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS grp TEXT`);
+  await q(`ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS plan TEXT`);
 }
-const KO_STAGES = { r32: 'Round of 32', r16: 'Round of 16', qf: 'Quarter-final', sf: 'Semi-final', final: 'Final' };
+const KO_STAGES = { r32: 'Round of 32', r16: 'Round of 16', qf: 'Quarter-final', sf: 'Semi-final', final: 'Final', s12: 'Super 12', s6: 'Super 6', q1: 'Qualifier 1', elim: 'Eliminator', q2: 'Qualifier 2' };
 const grpLetter = (i) => String.fromCharCode(65 + i);
 async function assignGroups(t, n) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain').sort((a, b) => (a.team_no || 99) - (b.team_no || 99));
@@ -16151,11 +16212,45 @@ const fmtLine = (t, caps) => {
   return `${t.grp_count} groups · top ${t.qualify} of each group go to the knockout\n` +
     Object.keys(by).sort().map((g) => `<b>Group ${g}:</b> ${by[g].map((c) => c.team_no + '. ' + escapeHtml(tm(c))).join(', ')}`).join('\n');
 };
-bot.command(['tformat', 'tgroups'], async (ctx) => {
+// ── tournament format: groups (A, B ...) -> Super 12 -> Super 6 -> Qualifier 1 / Eliminator / Qualifier 2 / Final ──
+const PLAN_RANK = { s12: 1, s6: 2, sf: 3, playoff: 3 };
+const PLAN_ALIAS = { super12: 's12', s12: 's12', super6: 's6', s6: 's6', playoff: 'playoff', playoffs: 'playoff', ipl: 'playoff', semis: 'sf', semi: 'sf', sf: 'sf' };
+const PLAN_PRESET = { ipl: ['playoff'], playoff: ['playoff'], super6: ['s6', 'playoff'], super12: ['s12', 's6', 'playoff'], semis: ['sf'] };
+const PLAN_NAME = { s12: 'Super 12', s6: 'Super 6', playoff: 'Qualifier 1 + Eliminator, Qualifier 2, Final', sf: 'Semi-finals, Final' };
+const planText = (t) => { const p = String(t.plan || '').split(',').filter(Boolean); return p.length ? ['Group / League', ...p.map((x) => PLAN_NAME[x] || x)].join('  ->  ') : 'not set'; };
+async function placeGroup(ctx, t, letter, keys) {
+  const done = [];
+  for (const key of keys) {
+    const team = await findTeam(t, key);
+    if (!team) continue;
+    await q(`UPDATE tournament_players SET grp=$3 WHERE tid=$1 AND telegram_id=$2`, [t.id, team.telegram_id, letter]);
+    done.push(tm(team));
+  }
+  const need = letter.charCodeAt(0) - 64;
+  if (done.length && need > t.grp_count) await q(`UPDATE tournaments SET grp_count=$2 WHERE id=$1`, [t.id, need]);
+  return ctx.reply(done.length ? `✅ Group ${letter}: ${done.map(escapeHtml).join(', ')}` : 'No team found. Check the team numbers in /teamlist', trep(ctx));
+}
+bot.command(['tformat', 'tgroups', 'format', 'formate'], async (ctx) => {
   const t = await hostTour(ctx); if (!t) return;
-  const a = cmdArgs(ctx).toLowerCase().split(/\s+/).filter(Boolean);
+  const a = cmdArgs(ctx).toLowerCase().split(/[\s,]+/).filter(Boolean);
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   if (!a.length) {
+    return ctx.reply(`<b>TOURNAMENT FORMAT</b>\n${fmtLine(t, caps)}\n\n<b>Stages:</b> ${planText(t)}\n\n` +
+      `<b>1. Groups</b>\n<blockquote>/format groups 2 qualify 6 — Group A and B, top 6 of each group go on\n/format A 1 2 3 4 5 6 — put these team numbers in Group A\n/format B 7 8 9 10 11 12 — Group B\n/format league qualify 4 — no groups, one table</blockquote>\n` +
+      `<b>2. Next stages</b>\n<blockquote>/format super12 — Super 12, then Super 6, then Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format super6 — Super 6, then the playoffs\n/format ipl — straight to Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format semis — semi-finals and final\n/format plan super12 super6 playoff — build your own order\n/format plan off — clear the stages</blockquote>\n` +
+      `<b>3. Run it</b>\n<blockquote>/nextstage — when the current stage is finished, the bot creates the next matches from the points table\n/points super12 — table of a stage (also super6, A, B)</blockquote>`, trep(ctx));
+  }
+  if (/^[a-h]$/.test(a[0]) && a.length >= 2) return placeGroup(ctx, t, a[0].toUpperCase(), a.slice(1));
+  if (PLAN_PRESET[a[0]] || a[0] === 'plan') {
+    let plan;
+    if (a[0] === 'plan') {
+      if (a[1] === 'off' || a[1] === 'none' || a.length === 1) plan = [];
+      else { plan = [...new Set(a.slice(1).map((x) => PLAN_ALIAS[x]).filter(Boolean))].sort((x, y) => PLAN_RANK[x] - PLAN_RANK[y]); if (!plan.length) return ctx.reply('Use: super12, super6, playoff, semis. Example: /format plan super12 super6 playoff', trep(ctx)); }
+    } else plan = PLAN_PRESET[a[0]];
+    await q(`UPDATE tournaments SET plan=$2 WHERE id=$1`, [t.id, plan.join(',') || null]);
+    return ctx.reply(`✅ <b>Stages saved</b>\n${planText({ plan: plan.join(',') })}\n\n<i>When a stage is finished, send /nextstage and the bot creates the next matches.</i>`, trep(ctx));
+  }
+  if (false) {
     return ctx.reply(`<b>TOURNAMENT FORMAT</b>\n${fmtLine(t, caps)}\n\n<b>Change it:</b>\n/tformat groups 3 qualify 4 — 3 groups, top 4 of each group go on\n/tformat league qualify 4 — one table, top 4 go on\n/tgroup A 1 2 3 — put teams 1, 2, 3 in Group A\n/tdates 2026-11-14 2026-12-21 — start and end date\n/teamdp 2 — reply to a photo to set the logo of team 2\n/tstage 5 qf — mark fixture 5 as a quarter-final (league, r32, r16, qf, sf, final)\n\nThe mini app shows this format in the Map tab.`, trep(ctx));
   }
   let g = t.grp_count, k = t.qualify;
@@ -16206,6 +16301,109 @@ bot.command('tstage', async (ctx) => {
   if (!no || !(st === 'league' || KO_STAGES[st])) return ctx.reply('Usage: /tstage &lt;fixture no&gt; &lt;league|r32|r16|qf|sf|final&gt;', trep(ctx));
   const r = await q(`UPDATE tour_fixtures SET stage=$3 WHERE tid=$1 AND no=$2`, [t.id, no, st]);
   return ctx.reply(r.rowCount ? `Match #${no} is now: ${st === 'league' ? 'League' : KO_STAGES[st]}` : 'No such fixture. See /schedule', trep(ctx));
+});
+
+
+// ── stage engine: builds Super 12 / Super 6 / Qualifier 1 / Eliminator / Qualifier 2 / Final from results ──
+async function stageTable(t, stage, grp) {
+  const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
+  const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND COALESCE(stage,'league')=$2`, [t.id, stage])).rows;
+  const inStage = new Set();
+  fx.forEach((f) => { inStage.add(Number(f.t1)); inStage.add(Number(f.t2)); });
+  const list = stage === 'league' ? caps.filter((c) => !grp || c.grp === grp) : caps.filter((c) => inStage.has(Number(c.telegram_id)));
+  const tb = new Map(list.map((c) => [Number(c.telegram_id), { id: Number(c.telegram_id), name: tm(c), grp: c.grp || null, p: 0, w: 0, l: 0, t: 0, pts: 0 }]));
+  for (const f of fx.filter((x) => x.status === 'done')) {
+    const a = tb.get(Number(f.t1)), b = tb.get(Number(f.t2));
+    if (!a || !b) continue;
+    a.p++; b.p++;
+    if (!f.winner) { a.t++; b.t++; a.pts++; b.pts++; }
+    else { const w = Number(f.winner) === a.id ? a : b, l = w === a ? b : a; w.w++; w.pts += 2; l.l++; }
+  }
+  return [...tb.values()].sort((x, y) => y.pts - x.pts || y.w - x.w || x.p - y.p);
+}
+async function leagueQualifiers(t) {
+  const k = t.qualify || 4;
+  if (!t.grp_count) return (await stageTable(t, 'league')).slice(0, k);
+  const out = [];
+  for (let g = 0; g < t.grp_count; g++) out.push(...(await stageTable(t, 'league', grpLetter(g))).slice(0, k));
+  return out.sort((x, y) => y.pts - x.pts || y.w - x.w || x.p - y.p);
+}
+async function addStageFixture(t, a, b, stage) {
+  const no = ((await q(`SELECT COALESCE(MAX(no),0)::int AS m FROM tour_fixtures WHERE tid=$1`, [t.id])).rows[0].m) + 1;
+  await q(`INSERT INTO tour_fixtures (tid, no, round, t1, t2, grp, stage) VALUES ($1,$2,0,$3,$4,NULL,$5)`, [t.id, no, a, b, stage]);
+  return no;
+}
+bot.command(['nextstage', 'nextround', 'advance'], async (ctx) => {
+  try {
+    const t = await hostTour(ctx); if (!t) return;
+    if (t.status !== 'ready') return ctx.reply('Stages can be created after the auction is complete.', trep(ctx));
+    const plan = String(t.plan || '').split(',').filter(Boolean);
+    if (!plan.length) return ctx.reply('No stages are set yet. Use /format first, for example /format super12 or /format ipl', trep(ctx));
+    const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
+    const nm = (id) => capName(caps, id);
+    const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 ORDER BY no`, [t.id])).rows;
+    const st = (f) => f.stage || 'league';
+    const KO = ['q1', 'elim', 'q2', 'sf', 'final'];
+    const loser = (f) => (Number(f.winner) === Number(f.t1) ? Number(f.t2) : Number(f.t1));
+    const one = (s) => fx.find((f) => st(f) === s);
+    const say = async (title, lines, notify) => {
+      const text = `🏁 <b>${escapeHtml(title)}</b>\n\n${lines.join('\n')}`;
+      for (const c of tourChats(t)) await tSay(ctx.telegram, c, text);
+      for (const n of notify || []) await notifyMatch(ctx.telegram, t, n.no, n.a, n.b);
+    };
+    const pendList = (list) => list.filter((f) => f.status !== 'done').map((f) => '#' + f.no).join(', ');
+    const ko = fx.filter((f) => KO.includes(st(f)));
+    if (ko.length) {
+      const pend = pendList(ko);
+      if (pend) return ctx.reply(`Finish these matches first: ${pend}`, trep(ctx));
+      const tied = ko.find((f) => !f.winner);
+      if (tied) return ctx.reply(`Match #${tied.no} has no winner. Set it with /win &lt;team&gt; ${tied.no}, then send /nextstage again.`, trep(ctx));
+      const q1 = one('q1'), el = one('elim'), q2 = one('q2'), sf = fx.filter((f) => st(f) === 'sf'), fin = one('final');
+      if (fin) return ctx.reply(`🏆 <b>CHAMPION: ${escapeHtml(nm(fin.winner))}</b>\nThe tournament plan is complete.`, trep(ctx));
+      if (q1 && el && !q2) {
+        const a = loser(q1), b = Number(el.winner);
+        const no = await addStageFixture(t, a, b, 'q2');
+        return say('QUALIFIER 2', [`<blockquote>#${no}  <b>${escapeHtml(nm(a))}</b> (lost Qualifier 1)  vs  <b>${escapeHtml(nm(b))}</b> (won Eliminator)</blockquote>`, 'The winner plays the Final.'], [{ no, a, b }]);
+      }
+      if (q1 && q2) {
+        const a = Number(q1.winner), b = Number(q2.winner);
+        const no = await addStageFixture(t, a, b, 'final');
+        return say('THE FINAL', [`<blockquote>#${no}  <b>${escapeHtml(nm(a))}</b> (won Qualifier 1)  vs  <b>${escapeHtml(nm(b))}</b> (won Qualifier 2)</blockquote>`], [{ no, a, b }]);
+      }
+      if (sf.length === 2) {
+        const a = Number(sf[0].winner), b = Number(sf[1].winner);
+        const no = await addStageFixture(t, a, b, 'final');
+        return say('THE FINAL', [`<blockquote>#${no}  <b>${escapeHtml(nm(a))}</b>  vs  <b>${escapeHtml(nm(b))}</b></blockquote>`], [{ no, a, b }]);
+      }
+      return ctx.reply('Nothing new to create right now.', trep(ctx));
+    }
+    const rank = { league: 0, s12: 1, s6: 2 };
+    const cur = ['s6', 's12', 'league'].find((s) => fx.some((f) => st(f) === s));
+    if (!cur) return ctx.reply('There are no matches yet. Add the group / league matches with /addmatch first.', trep(ctx));
+    const pend = pendList(fx.filter((f) => st(f) === cur));
+    if (pend) return ctx.reply(`Finish these matches first: ${pend}`, trep(ctx));
+    const next = plan.find((p) => PLAN_RANK[p] > rank[cur]);
+    if (!next) return ctx.reply('Your stage plan is complete. Add more matches with /addmatch.', trep(ctx));
+    const pool = cur === 'league' ? await leagueQualifiers(t) : await stageTable(t, cur);
+    const made = [];
+    const rr = async (teams, stage, title) => {
+      for (let i = 0; i < teams.length; i++) for (let j = i + 1; j < teams.length; j++) made.push({ no: await addStageFixture(t, teams[i].id, teams[j].id, stage), a: teams[i].id, b: teams[j].id });
+      return say(title, [`<b>Teams:</b> ${teams.map((x, i) => `${i + 1}. ${escapeHtml(x.name)}`).join(', ')}`, `${made.length} matches created: #${made[0].no} to #${made[made.length - 1].no}. See /schedule.`, 'Win = 2 points, tie = 1 point. Check the table with /points ' + (stage === 's12' ? 'super12' : 'super6')]);
+    };
+    if (next === 's12') { if (pool.length < 3) return ctx.reply('At least 3 teams are needed for Super 12. Check /format.', trep(ctx)); return rr(pool, 's12', `SUPER 12 · ${pool.length} teams`); }
+    if (next === 's6') { const top = pool.slice(0, 6); if (top.length < 3) return ctx.reply('Not enough teams for Super 6.', trep(ctx)); return rr(top, 's6', `SUPER 6 · top ${top.length} teams`); }
+    const top = pool.slice(0, 4);
+    if (top.length < 4) return ctx.reply('At least 4 teams are needed for the playoffs.', trep(ctx));
+    if (next === 'sf') {
+      const n1 = await addStageFixture(t, top[0].id, top[3].id, 'sf'), n2 = await addStageFixture(t, top[1].id, top[2].id, 'sf');
+      return say('SEMI-FINALS', [`<blockquote>#${n1}  <b>${escapeHtml(top[0].name)}</b> vs <b>${escapeHtml(top[3].name)}</b></blockquote>`, `<blockquote>#${n2}  <b>${escapeHtml(top[1].name)}</b> vs <b>${escapeHtml(top[2].name)}</b></blockquote>`], [{ no: n1, a: top[0].id, b: top[3].id }, { no: n2, a: top[1].id, b: top[2].id }]);
+    }
+    const n1 = await addStageFixture(t, top[0].id, top[1].id, 'q1'), n2 = await addStageFixture(t, top[2].id, top[3].id, 'elim');
+    return say('PLAYOFFS', [
+      `<b>Qualifier 1</b> (winner goes to the Final, loser gets a second chance)\n<blockquote>#${n1}  <b>${escapeHtml(top[0].name)}</b> vs <b>${escapeHtml(top[1].name)}</b></blockquote>`,
+      `<b>Eliminator</b> (loser is out)\n<blockquote>#${n2}  <b>${escapeHtml(top[2].name)}</b> vs <b>${escapeHtml(top[3].name)}</b></blockquote>`,
+      'Then /nextstage creates Qualifier 2 and the Final.'], [{ no: n1, a: top[0].id, b: top[1].id }, { no: n2, a: top[2].id, b: top[3].id }]);
+  } catch (e) { console.error('nextstage:', e.message); ctx.reply('Could not create the next stage: ' + String(e.message).slice(0, 100)).catch(() => {}); }
 });
 
 // team logo: reply to a photo with /teamdp <team>, or send the photo with that caption
