@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r164-2026-12-02-round2-postpone'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r165-2026-12-02-schedule-picker'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 // Cutting a name with slice() can split an emoji / fancy letter in half. Telegram then refuses the text
 // ("text must be encoded in UTF-8"). Clean every outgoing text and caption once, here.
@@ -245,6 +245,10 @@ const PE = {
   money:    { id: '5417924076503062111', fb: '💰' },
   female:   { id: '5877555731170856986', fb: '♀️' }, // female badge
   male:     { id: '6095758825929840339', fb: '♂️' }, // male badge
+  calendar: { id: '5413879192267805083', fb: '📅' },
+  clock2:   { id: '5408910404732595664', fb: '🕒' },
+  repeat:   { id: '5807548507275403103', fb: '🔁' },
+  stadium:  { id: '6228657423444354558', fb: '🏟' },
   // Never emit <tg-emoji> HTML (shows as raw code for most bots). Unicode only.
   e: (key, fb) => {
     const p = PE[key];
@@ -430,6 +434,10 @@ const PREMIUM_EMOJI = {
   '🔒': '5231245436106318447', '🎉': '5193209274452425995', '🎊': '6298535785436022911',
   '🔔': '5242628160297641831', '🛑': '5472379060610961186', '🧢': '5859387370968714964',
   '🎙': '6240038021626862152', '⌛': '5451646226975955576',
+  '📅': '5413879192267805083', '📆': '5413879192267805083', '🗓': '5413879192267805083',
+  '🕒': '5408910404732595664', '🕐': '5408910404732595664',
+  '🔁': '5807548507275403103', '🔂': '5807548507275403103',
+  '🏟': '6228657423444354558',
 };
 const PREMIUM_RE_SRC = Object.keys(PREMIUM_EMOJI)
   .sort((x, y) => y.length - x.length)
@@ -14401,7 +14409,7 @@ bot.command(['teamlist', 'teams', 'tlist'], async (ctx) => {
   if (!isGroup(ctx)) return;
   try {
     const t = await activeTour(ctx.chat.id);
-    if (!t) return ctx.reply('No tournament here. An admin can start one with /tournament.', trep(ctx));
+    if (!t) return ltPick(ctx, 't', 'TEAMS');
     const full = await tourText(t);
     // Telegram limit is 4096 chars: split on team blocks so 18 full squads still send
     const parts = full.split('</blockquote>').map((x, i, arr) => (i < arr.length - 1 ? x + '</blockquote>' : x));
@@ -15200,19 +15208,62 @@ async function addFixture(t, a, b) {
 }
 const tourChats = (t) => [...new Set([Number(t.auction_chat_id || t.group_chat_id), Number(t.group_chat_id)])];
 // the schedule is built by the organizer: newest match on top, results shown on the same line
-async function scheduleText(t) {
+async function scheduleLines(t) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 ORDER BY no`, [t.id])).rows;
-  let s = `🏆 <b>SCHEDULE</b> · ${escapeHtml(t.name)}\n\n`;
-  if (!fx.length) return s + 'No match is scheduled yet. The organizer will add matches here.';
-  const lines = [];
+  const seen = new Set(), lines = [];
   for (const f of fx) {
-    const res = f.status === 'done' ? (f.winner ? `  ✅ <b>${escapeHtml(capName(caps, f.winner))}</b> won` : '  🤝 tied') : f.status === 'postponed' ? '  ⚠ postponed' : '';
-    const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : (f.grp ? ` ${escapeHtml(f.grp)}` : '');
-    lines.push(`<b>#${f.no}</b>${stg} · ${escapeHtml(capName(caps, f.t1))} ⚔ ${escapeHtml(capName(caps, f.t2))}${f.pdate ? `  ⏳ ${escapeHtml(f.pdate)}` : ''}${res}`);
+    const res = f.status === 'done' ? (f.winner ? `  ✅ <b>${escapeHtml(capName(caps, f.winner))}</b> won` : '  🤝 tied') : f.status === 'postponed' ? '  🕒 postponed' : '';
+    const key = [Number(f.t1), Number(f.t2)].sort().join('-') + ':' + (f.stage || 'league');
+    const again = seen.has(key); seen.add(key);
+    const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : (again ? ' 🔁 Round 2' : (f.grp ? ` ${escapeHtml(f.grp)}` : ''));
+    lines.push(`🏟 <b>#${f.no}</b>${stg} · ${escapeHtml(capName(caps, f.t1))} ⚔ ${escapeHtml(capName(caps, f.t2))}${f.pdate ? `  📅 ${escapeHtml(f.pdate)}` : ''}${res}`);
   }
-  return s + lines.join('\n\n') + `\n\n<i>Play your match in any group. The result is linked automatically when it ends. If needed, the organizer can link it with /tlink &lt;no&gt; inside the match group.</i>`;
+  return lines;
 }
+// 10 matches per page: keeps every page under the 45 premium emojis one message can carry
+async function schedulePages(t) {
+  const lines = await scheduleLines(t);
+  const head = `🏆 <b>SCHEDULE</b> · ${escapeHtml(t.name)}`;
+  if (!lines.length) return [head + '\n\nNo match is scheduled yet. The organizer will add matches here.'];
+  const pages = [];
+  for (let i = 0; i < lines.length; i += 10) pages.push(head + (lines.length > 10 ? ` · ${Math.floor(i / 10) + 1}/${Math.ceil(lines.length / 10)}` : '') + '\n\n' + lines.slice(i, i + 10).join('\n\n'));
+  return pages;
+}
+async function scheduleText(t) { return (await schedulePages(t))[0]; }
+const schKb = (tid, page, pages) => Markup.inlineKeyboard([
+  ...(pages > 1 ? [[tbtn('◀ Prev', `sch:${tid}:${(page + pages - 1) % pages}`, 'primary'), tbtn(`${page + 1}/${pages}`, `sch:${tid}:${page}`, 'primary'), tbtn('Next ▶', `sch:${tid}:${(page + 1) % pages}`, 'primary')]] : []),
+  [tbtn('Tournaments', 'schl:0', 'danger')],
+]);
+async function sendSchedulePage(ctx, t, page, edit) {
+  const pages = await schedulePages(t);
+  const pg = Math.min(Math.max(page, 0), pages.length - 1);
+  const extra = { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: schKb(t.id, pg, pages.length).reply_markup };
+  if (edit) return ctx.editMessageText(pages[pg], extra).catch((e) => { if (!/not modified/i.test(e.message || '')) console.error('sch edit:', e.message); });
+  return ctx.reply(pages[pg], { ...extra, reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true });
+}
+// any group: every running tournament as a button; k = t (teams) / s (schedule) / p (points)
+async function ltPick(ctx, k, title) {
+  const ts = await ltList();
+  if (!ts.length) return ctx.reply('No tournament is running right now.', trep(ctx));
+  const data = (t) => (k === 's' ? `sch:${t.id}:0` : `lt:${t.id}:${k}`);
+  return ctx.reply(`🏆 <b>${title}</b>\nChoose a tournament:`, { parse_mode: 'HTML', reply_markup: Markup.inlineKeyboard(ts.map((t) => [tbtn(`🏆 ${t.name}`.slice(0, 40), data(t), 'primary')])).reply_markup, reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true });
+}
+bot.action(/^sch:(\d+):(\d+)$/, async (ctx) => {
+  try {
+    await ctx.answerCbQuery().catch(() => {});
+    const t = await getTour(ctx.match[1]);
+    if (!t) return;
+    return sendSchedulePage(ctx, t, Number(ctx.match[2]), true);
+  } catch (e) { console.error('sch:', e.message); }
+});
+bot.action(/^schl:0$/, async (ctx) => {
+  try {
+    await ctx.answerCbQuery().catch(() => {});
+    const ts = await ltList();
+    return ctx.editMessageText('🏆 <b>SCHEDULE</b>\nChoose a tournament:', { parse_mode: 'HTML', reply_markup: Markup.inlineKeyboard(ts.map((t) => [tbtn(`🏆 ${t.name}`.slice(0, 40), `sch:${t.id}:0`, 'primary')])).reply_markup }).catch(() => {});
+  } catch (e) { console.error('schl:', e.message); }
+});
 async function announceTeamsAndSchedule(tg, t) {
   const teams = await tourText(t);
   for (const c of tourChats(t)) await tSay(tg, c, `🏁 <b>AUCTION COMPLETE</b>\n\n${teams}\n<i>The organizer will schedule the matches with /addmatch. Captains get a notification for every match.</i>`);
@@ -15221,8 +15272,8 @@ async function announceTeamsAndSchedule(tg, t) {
 }
 function splitBq(txt, max = 3600) {
   const parts = String(txt).split('\n\n');
-  const out = []; let cur = '';
-  for (const p of parts) { if (cur && (cur + '\n\n' + p).length > max) { out.push(cur); cur = p; } else cur = cur ? cur + '\n\n' + p : p; }
+  const out = []; let cur = '', cnt = 0;
+  for (const p of parts) { if (cur && ((cur + '\n\n' + p).length > max || cnt >= 11)) { out.push(cur); cur = p; cnt = 1; } else { cur = cur ? cur + '\n\n' + p : p; cnt++; } }
   if (cur.trim()) out.push(cur);
   return out;
 }
@@ -15235,26 +15286,26 @@ async function myScheduleText(t, c) {
   const lines = fx.map((f) => {
     const opp = Number(f.t1) === id ? f.t2 : f.t1;
     const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : '';
-    const res = f.status === 'done' ? (f.winner ? (Number(f.winner) === id ? '  ✅ Won' : '  ❌ Lost') : '  🤝 Tied') : f.status === 'postponed' ? '  ⚠ postponed' : '';
-    return `<b>#${f.no}</b>${stg} · ⚔ ${escapeHtml(capName(caps, opp))}  ⏳ ${f.pdate ? escapeHtml(f.pdate) : 'date to be announced'}${res}`;
+    const res = f.status === 'done' ? (f.winner ? (Number(f.winner) === id ? '  ✅ Won' : '  ❌ Lost') : '  🤝 Tied') : f.status === 'postponed' ? '  🕒 postponed' : '';
+    return `🏟 <b>#${f.no}</b>${stg} · ⚔ ${escapeHtml(capName(caps, opp))}  📅 ${f.pdate ? escapeHtml(f.pdate) : 'date to be announced'}${res}`;
   });
   return s + lines.join('\n\n') + '\n\n<i>Full tournament schedule: /schedule all</i>';
 }
 bot.command(['schedule', 'fixtures'], async (ctx) => {
-  const wantAll = /^(all|full)\b/i.test(cmdArgs(ctx).trim());
-  if (!wantAll) {
-    const my = await findMyTeam(ctx.from.id, isGroup(ctx) ? ctx.chat.id : null, true);
-    if (my) {
-      const txt = await myScheduleText(my.t, my.c);
-      { const ps = splitBq(txt); for (let i = 0; i < ps.length; i++) await ctx.reply(ps[i], i === 0 ? trep(ctx) : { parse_mode: 'HTML' }); }
-      return;
+  try {
+    const wantAll = /^(all|full)\b/i.test(cmdArgs(ctx).trim());
+    if (!wantAll) {
+      const my = await findMyTeam(ctx.from.id, isGroup(ctx) ? ctx.chat.id : null, true);
+      if (my) {
+        const ps = splitBq(await myScheduleText(my.t, my.c));
+        for (let i = 0; i < ps.length; i++) await ctx.reply(ps[i], i === 0 ? trep(ctx) : { parse_mode: 'HTML' });
+        return;
+      }
     }
-  }
-  if (!isGroup(ctx)) return;
-  const t = await activeTour(ctx.chat.id);
-  if (!t || t.status !== 'ready') return ctx.reply('The schedule is available after the auction.', trep(ctx));
-  const full = await scheduleText(t);
-  { const ps = splitBq(full); for (let i = 0; i < ps.length; i++) await ctx.reply(ps[i], i === 0 ? trep(ctx) : { parse_mode: 'HTML' }); }
+    const here = isGroup(ctx) ? await activeTour(ctx.chat.id) : null;
+    if (here && here.status === 'ready') return sendSchedulePage(ctx, here, 0, false);
+    return ltPick(ctx, 's', 'SCHEDULE');
+  } catch (e) { console.error('schedule:', e.message); return ctx.reply('Could not load the schedule right now. Please try again.').catch(() => {}); }
 });
 async function notifyMatch(tg, t, no, a, b) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
@@ -16021,7 +16072,7 @@ bot.action(/^lt:(\d+)(?::([a-z])(\d*))?$/, async (ctx) => {
       const rows = (await q(`SELECT f.no, f.t1, f.t2, m.status FROM tour_fixtures f JOIN matches m ON m.id=f.match_id WHERE f.tid=$1 AND m.status IN ('captains','toss','innings1','innings2') ORDER BY f.no`, [t.id]).catch(() => ({ rows: [] }))).rows;
       text = `🔴 <b>LIVE MATCHES</b> · ${escapeHtml(t.name)}\n\n` + (rows.length ? rows.map((r) => `<blockquote>#${r.no}  <b>${escapeHtml(capName(caps, r.t1))}</b> vs <b>${escapeHtml(capName(caps, r.t2))}</b>\n${r.status === 'innings2' ? 'Second innings' : r.status === 'innings1' ? 'First innings' : 'Starting'}</blockquote>`).join('') : 'No match is being played right now.');
     } else text = await tourText(t);
-    const pages = htmlPages(text);
+    const pages = k === 's' ? await schedulePages(t) : htmlPages(text);
     const page = Math.min(Math.max(pg, 0), pages.length - 1);
     return ctx.editMessageText(pages[page], { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: ltKb(t.id, k, page, pages.length).reply_markup })
       .catch((e) => { if (!/not modified/i.test(e.message || '')) console.error('lt edit:', e.message); });
@@ -16198,9 +16249,8 @@ async function pointsTable(t) {
   return [...tb.values()].sort((x, y) => y.pts - x.pts || y.w - x.w || x.p - y.p);
 }
 bot.command(['points', 'ptable', 'standings'], async (ctx) => {
-  if (!isGroup(ctx)) return;
-  const t = await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0];
-  if (!t) return ctx.reply('There is no tournament here.', trep(ctx));
+  const t = (isGroup(ctx) ? await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0] : null);
+  if (!t) return ltPick(ctx, 'p', 'POINTS TABLE');
   const arg = cmdArgs(ctx).toLowerCase().trim();
   let tb, label = '';
   if (/^(super12|s12)$/.test(arg)) { tb = await stageTable(t, 's12'); label = ' · Super 12'; }
