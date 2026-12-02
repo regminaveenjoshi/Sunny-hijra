@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r157-2026-12-02-teamlist-split'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r158-2026-12-02-fifty-mention'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 // Cutting a name with slice() can split an emoji / fancy letter in half. Telegram then refuses the text
 // ("text must be encoded in UTF-8"). Clean every outgoing text and caption once, here.
@@ -1337,7 +1337,7 @@ function videoName(p) {
   const un = cleanName(p.username || '', '').trim();
   if (un) return un;
   const id = p.telegram_id ?? p.id;
-  return id != null && Number(id) > 0 ? `P${String(id).slice(-4)}` : 'Player';
+  return id != null && Number(id) > 0 ? String(id) : 'Player';
 }
 
 // 1280x720 transparent overlay for the "WINNING TEAM" video: captain in the CAP box, players line by line in the PLAYER LIST box
@@ -10027,7 +10027,10 @@ async function sendFiftyVideo(telegram, groupId, p, runs, balls) {
   if (!MATCH_VIDEOS || !p || isBotId(p.telegram_id) || !fs.existsSync(srcVideo)) return;
   const name = videoName(p);
   const sr = balls > 0 ? ((runs * 100) / balls).toFixed(2) : '0.00';
-  const caption = `🏏 *${mdEsc(name)}* — *${runs}* (${balls})  ·  SR ${sr}`;
+  const tgName = [p.first_name, p.last_name].filter(Boolean).join(' ').trim() || (p.username ? '@' + p.username : name);
+  const uid = Number(p.telegram_id ?? p.id);
+  const who = uid > 0 ? `[${String(tgName).replace(/[\[\]()_*`\\]/g, '')}](tg://user?id=${uid})` : `*${mdEsc(name)}*`;
+  const caption = `🏏 ${who} — *${runs}* (${balls})  ·  SR ${sr}`;
   try {
     const buf = await queueVideo(() => renderFiftyVideo({ name, runs, balls }, female));
     await sendVideoBuf(telegram, groupId, buf, caption);
