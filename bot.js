@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r175-2026-12-03-stress'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r176-2026-12-03-pro-commentary'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -4855,28 +4855,34 @@ bot.command(['lang', 'setlang', 'commentary'], async (ctx) => {
   if (!isGroup(ctx)) return ctx.reply('Use this in a group.');
   try {
     const arg = String(ctx.message?.text || '').split(/\s+/)[1]?.toLowerCase() || '';
-    if (!arg || !['en', 'english', 'hi', 'hindi', 'हिं', 'हिंदी', 'hl', 'hinglish'].includes(arg)) {
+    if (!arg || !['en', 'english', 'hi', 'hindi', 'हिं', 'हिंदी', 'hl', 'hinglish', 'pro', 'hp', 'prohl', 'prohinglish', 'proen', 'ep', 'proenglish'].includes(arg)) {
       const cur = await getGroupLang(ctx.chat.id);
       return ctx.reply(
         `🎙️ *Commentary language*\n` +
-          `> Current: *${cur === 'hi' ? 'Hindi' : cur === 'hl' ? 'Hinglish' : 'English'}*\n\n` +
+          `> Current: *${cur === 'hi' ? 'Hindi' : cur === 'hl' ? 'Hinglish' : cur === 'hp' ? 'Pro Hinglish' : cur === 'ep' ? 'Pro English' : 'English'}*\n\n` +
           `Change with:\n` +
           `/lang en  — English commentary\n` +
           `/lang hi  — Hindi commentary\n` +
-          `/lang hl  — Hinglish commentary`,
+          `/lang hl  — Hinglish commentary (funny)\n` +
+          `/lang pro  — Pro Hinglish (TV commentator style)\n` +
+          `/lang proen  — Pro English (TV commentator style)`,
         { parse_mode: 'Markdown' }
       );
     }
     const isHost = (await getActiveMatch(ctx.chat.id))?.host_telegram_id == ctx.from.id;
     if (!isHost && !(await isGroupAdmin(ctx.chat.id, ctx.from.id)) && !isAdmin(ctx.from.id))
       return ctx.reply('❌ Only the host or a group admin can change commentary language.');
-    const lang = ['hi', 'hindi', 'हिं', 'हिंदी'].includes(arg) ? 'hi' : ['hl', 'hinglish'].includes(arg) ? 'hl' : 'en';
+    const lang = ['hi', 'hindi', 'हिं', 'हिंदी'].includes(arg) ? 'hi' : ['hl', 'hinglish'].includes(arg) ? 'hl' : ['pro', 'hp', 'prohl', 'prohinglish'].includes(arg) ? 'hp' : ['proen', 'ep', 'proenglish'].includes(arg) ? 'ep' : 'en';
     await setGroupLang(ctx.chat.id, lang);
     await ctx.reply(
       lang === 'hi'
         ? '🎙️ कमेंट्री अब *हिंदी* में चलेगी।'
         : lang === 'hl'
         ? '🎙️ Commentary ab *Hinglish* me chalegi.'
+        : lang === 'hp'
+        ? '🎙️ Commentary ab *Pro Hinglish* (TV commentator style) me chalegi.'
+        : lang === 'ep'
+        ? '🎙️ Commentary set to *Pro English* (TV commentator style).'
         : '🎙️ Commentary language set to *English*.',
       { parse_mode: 'Markdown' }
     );
@@ -7971,7 +7977,7 @@ async function getGroupLang(chatId) {
   if (langCache.has(k)) return langCache.get(k);
   try {
     const { rows } = await q(`SELECT commentary_lang FROM group_settings WHERE chat_id=$1`, [chatId]);
-    const lang = ['hi', 'hl'].includes(rows[0]?.commentary_lang) ? rows[0].commentary_lang : 'en';
+    const lang = ['hi', 'hl', 'hp', 'ep'].includes(rows[0]?.commentary_lang) ? rows[0].commentary_lang : 'en';
     langCache.set(k, lang);
     return lang;
   } catch (_) {
@@ -7979,7 +7985,7 @@ async function getGroupLang(chatId) {
   }
 }
 async function setGroupLang(chatId, lang) {
-  const l = ['hi', 'hl'].includes(lang) ? lang : 'en';
+  const l = ['hi', 'hl', 'hp', 'ep'].includes(lang) ? lang : 'en';
   await q(
     `INSERT INTO group_settings (chat_id, commentary_lang, updated_at) VALUES ($1,$2,NOW())
      ON CONFLICT (chat_id) DO UPDATE SET commentary_lang=$2, updated_at=NOW()`,
@@ -8023,6 +8029,38 @@ const FUNNY = {
     '6': ['छक्का! गेंद स्टेडियम के बाहर चाय पीने गई।', 'छक्का! गेंद को पासपोर्ट चाहिए।', 'आसमान में भेज दिया! NASA का फोन आया।'],
     out: ['आउट! पवेलियन की तरफ वापस चलो भाई।', 'गया! स्टम्प्स ने भांगड़ा कर दिया।', 'विकेट! बल्लेबाज़ का चेहरा देखने लायक है।'],
   },
+};
+
+// ─── Commentator-style packs: /lang pro (Hinglish) and /lang proen (English). Original lines written in the spirit of classic TV commentary ───
+const PRO_COMM = {
+  hp: {
+    '0': ['Dot ball! Bowler ne darwaza band kar diya, batsman bahar khada reh gaya.', 'Kuch nahi mila. Dabaav ki ghadi hai, aur dabaav batsman pe hai.', 'Dot ball. Jab run nahi bante to wicket ke raste khulte hain.', 'Ek dum tight line, batsman ke paas koi jawab nahi tha.', 'Dot! Chhote chhote dabaav hi bade wicket dilate hain.', 'Gend ne bat ko chhua tak nahi, aur bowler muskura raha hai.', 'Zero run. Scoreboard ruka hua hai, ghadi chal rahi hai.', 'Patience ka imtihaan hai ye, aur abhi tak batsman fail.'],
+    '1': ['Ek run, strike badli. Samajhdaar cricket.', 'Single liya, aur dono batsman wapas set. Chhoti chhoti cheezein bada score banati hain.', 'Ek run, bina shor ke. Yehi to hai asli batting.', 'Gap dhoondh ke ek run. Dimaag laga ke khel raha hai.', 'Single! Scoreboard chalta rahe, wahi kaafi hai.', 'Ek run lena bhi ek kala hai, aur ye kalakaar hai.'],
+    '2': ['Do run! Running between the wickets mein dum hai.', 'Gap me gend, aur do run pakke. Fielder bas dekhte reh gaye.', 'Do run, aur dono ne dil se bhaage. Fitness ka kamaal.', 'Wapas aaya doosre run ke liye, aur safe! Jazba dekho.', 'Do run bore mein. Kheti ki tarah, ek ek karke fasal aati hai.'],
+    '3': ['Teen run! Outfield ko to jaise naap liya batsman ne.', 'Teen run, fielder ne peecha kiya par gend ne bhaagne ka plan bana liya tha.', 'Teen! Pair thakne wale hain par scoreboard nahi.', 'Ek ek inch ka hisaab. Teen run, dil khush.'],
+    '4': ['CHAUKA! Gend ne boundary ka raasta seedha pakda, bina rukawat.', 'Kya timing hai! Bat ne bola aur gend ne maan liya. Four!', 'Boundary! Fielder bas taali baja sakta hai.', 'Chauka! Ye shot kitabon mein likhne laayak hai.', 'Gap dhoondha aur gend ko railway ki tarah chala diya. Four!', 'Chauka! Batsman ne sirf kalai ghumayi, baaki kaam bat ne kiya.', 'Bahut sundar! Boundary rope ne gend ko gale lagaya.'],
+    '5': ['Paanch run! Overthrow ne to jaise tohfa de diya.', 'Paanch! Fielding mein bhool aur bowler ka sar jhuka.'],
+    '6': ['CHHAKKA! Gend ne stadium ki chhat ko salaam kiya.', 'Kya maara hai! Gend ne aasman ki sair kar li. Six!', 'Seedha stand me! Dekhne walon ki taliyan, bowler ki khamoshi.', 'CHHAKKA! Gend ko jaise pankh lag gaye.', 'Bat ghuma aur gend gayab. Ye hai asli power hitting!', 'Gend ko aise uthaya jaise phool ko uthate hain, aur phenka seedha bahar. Chhakka!', 'Six! Bowler ke chehre ka rang dekho.', 'Itna lamba chhakka ki fielder ko bhi pata nahi chala gend kahan gayi.'],
+    'out': ['OUT! Bowler ne jaal bichhaya aur batsman usme fans gaya.', 'Wicket! Jab nasha chadhta hai, tab gend sab bhula deti hai.', 'Gaya! Pavilion ka raasta kitna lamba lagta hai ab.', 'OUT! Ek hi number ne poori kahani badal di.', 'Wicket! Bowler jeet gaya, dimaag ki ladai mein.', 'Bowled! Aur stumps ne zor se naach kiya.', 'OUT! Batsman ko bhi pata tha, par der ho chuki thi.', 'Wicket! Match ka rukh yahin se ghoom gaya.'],
+    'hat': ['HAT-TRICK! Teen gend, teen wicket, aur stadium sannate me.', 'Hat-trick! Itihaas ban gaya, aur bowler ka naam amar ho gaya.'],
+    'duck': ['Zero pe out! Khata khulne se pehle hi band ho gaya.', 'Duck! Kabhi kabhi pehli gend hi kahani khatam kar deti hai.'],
+    'fifty': ['Half-century! Dheere dheere, par bilkul sahi raaste pe.', 'Fifty poora! Ye pari bahut kuch kehti hai.'],
+    'hundred': ['CENTURY! Aaj ka din sirf iska hai. Salaam!', 'Sau run! Aise din kabhi kabhi hi aate hain.']
+  },
+  ep: {
+    '0': ['Dot ball. The bowler has closed the door and the batsman is left standing outside.', 'No run. Pressure is building and it is sitting firmly on the batsman.', 'Beaten! Not a sniff for the batter there.', 'Tight line, nothing to hit. The bowler is in control.', 'Dot ball. Wickets are built out of moments like this.', 'A dot. You can hear a pin drop.'],
+    '1': ['Just a single, keeps the scoreboard ticking.', 'Pushed into the gap, one taken. Smart cricket.', 'A quick single, strike rotated nicely.', 'One run. Calm heads out there.', 'Nudged away for one. Plenty of time yet.'],
+    '2': ['Two runs, good running between the wickets.', 'Placed in the gap and they come back for the second.', 'They scamper two. Fitness on show.', 'Two more on the board, and well run!'],
+    '3': ['Three! That one just kept running, and so did they.', 'Three runs, the fielder had no chance of cutting that off.', 'Great hustle for three, that is excellent running.'],
+    '4': ['FOUR! Beautifully timed, and the fielder can only watch.', 'That is a gorgeous shot, races away to the rope.', 'Cracked away for four! Pure timing, no power needed.', 'Boundary! The bat sings and the ball obeys.', 'Four runs! Straight through the gap, class on display.', 'Pierces the field, and that is all the way for four.'],
+    '5': ['Five runs! A misfield and a gift for the batting side.', 'Overthrows! Five on the board, and the bowler is not happy.'],
+    '6': ['SIX! That has gone into the stands!', 'Gone, and gone for good! Maximum!', 'Right out of the middle, and it is over the rope. Six!', 'What a strike! That is out of the ground.', 'SIX! Cleared the boundary with ease.', 'Picked up and dispatched. That is a massive hit!', 'Into the crowd! The batsman has played that with sheer power.'],
+    'out': ['OUT! The bowler has done him, and the walk back begins.', 'Gone! Wicket! Absolutely the right call.', 'Bowled him! The stumps are shattered!', 'That is the big wicket! The momentum swings.', 'OUT! A moment of magic from the bowler.', 'Wicket! He has to go, and the fielding side erupts.'],
+    'hat': ['HAT-TRICK! Three balls, three wickets, and history is made!', 'It is a hat-trick! What an extraordinary moment!'],
+    'duck': ['A duck! He will want to forget that one.', 'Out for nought. Cruel, but that is cricket.'],
+    'fifty': ['That is a fifty, and a fine one at that.', 'Half-century raised! Well played.'],
+    'hundred': ['HUNDRED! What a knock, take a bow!', 'A century! One for the memory books.']
+  }
 };
 const COMMENT_HI = {
   '0': [
@@ -8663,7 +8701,8 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
     ? `${pe('ball','⚪')} <b>DOT BALL</b>`
     : `${runs === 6 ? pe('six','🚀') : runs === 4 ? pe('bat','🏏') : pe('bat','🏏')} <b>${runs} RUN${runs === 1 ? '' : 'S'}!</b>`;
   const lang = await getGroupLang(groupId);
-  const cmtPool = (FUNNY[lang] && FUNNY[lang][isWicket ? 'out' : String(runs)])
+  const cmtPool = (PRO_COMM[lang] && PRO_COMM[lang][isWicket ? 'out' : String(runs)])
+    || (FUNNY[lang] && FUNNY[lang][isWicket ? 'out' : String(runs)])
     || (lang === 'hi' ? COMMENT_HI : COMMENT)[isWicket ? 'out' : String(runs)]
     || COMMENT[isWicket ? 'out' : String(runs)]
     || COMMENT['0']
@@ -8710,6 +8749,7 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
         `${pe('trophy','🎩')} <b>${fancy('HAT-TRICK')}!</b>\n` +
           `${pe('ok','🎊')} Congratulations ${disp(bowlerP)} — <b>three wickets in three balls!</b>`
       );
+      if (PRO_COMM[lang]) notes.push(`🎙 <i>${escapeHtml(pick(PRO_COMM[lang].hat))}</i>`);
     }
     if (bowlWk === 5) {
       gifKeys.push('5fer');
@@ -8727,6 +8767,7 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
     if (afterRuns === 0) {
       gifKeys.push('dugout');
       notes.push(`${pe('batsman','🦆')} <b>DUCK OUT!</b> ${disp(strikerP)} is out for 0.`);
+      if (PRO_COMM[lang]) notes.push(`🎙 <i>${escapeHtml(pick(PRO_COMM[lang].duck))}</i>`);
     }
     gifKeys.push('out');
   } else {
@@ -8748,12 +8789,14 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
         `${pe('star','💯')} <b>${fancy('CENTURY')}!</b>\n` +
           `${pe('ok','🎊')} Congratulations ${disp(strikerP)} — hit the <b>100!</b>`
       );
+      if (PRO_COMM[lang]) notes.push(`🎙 <i>${escapeHtml(pick(PRO_COMM[lang].hundred))}</i>`);
     } else if (hitBatMs === 50) {
       gifKeys.push('50');
       notes.push(
         `${pe('spark','💠')} <b>${fancy('FIFTY')}!</b>\n` +
           `${pe('ok','🎊')} Congratulations ${disp(strikerP)} — hit the <b>50!</b>`
       );
+      if (PRO_COMM[lang]) notes.push(`🎙 <i>${escapeHtml(pick(PRO_COMM[lang].fifty))}</i>`);
       // FIFTY video (pauses for 3s with the batsman's numbers) - rendered in the background, the game does not wait
       sendFiftyVideo(telegram, groupId, strikerP, afterRuns, afterBalls).catch((e) => console.error('fifty video:', e.message));
     }
