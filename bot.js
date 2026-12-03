@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r171-2026-12-03-dummy-teams'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r173-2026-12-03-dummyadd-pretoss'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -13182,6 +13182,8 @@ async function runBroadcast(ctx, pin) {
   if (scope !== 'users') targets.push(...(await knownGroups()));
   if (scope !== 'groups') targets.push(...(await q(`SELECT telegram_id FROM users WHERE telegram_id > 0`)).rows.map((r) => Number(r.telegram_id)));
   targets = [...new Set(targets)].filter((id) => !banned.has(id));
+  await q(`CREATE TABLE IF NOT EXISTS broadcast_log (batch BIGINT NOT NULL, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL, pinned BOOLEAN DEFAULT FALSE)`).catch(() => {});
+  const batch = Date.now();
   await ctx.reply(`Broadcasting${pin ? ' and pinning' : ''} to ${targets.length} chats…`);
   let ok = 0, fail = 0, pinned = 0, pinFail = 0;
   for (const id of targets) {
@@ -13190,14 +13192,35 @@ async function runBroadcast(ctx, pin) {
         ? await ctx.telegram.copyMessage(id, ctx.chat.id, rep.message_id)
         : await ctx.telegram.sendMessage(id, args, { disable_web_page_preview: true });
       ok++;
+      let didPin = false;
       if (pin && sent && sent.message_id) {
-        try { await ctx.telegram.pinChatMessage(id, sent.message_id, { disable_notification: true }); pinned++; } catch (_) { pinFail++; }
+        try { await ctx.telegram.pinChatMessage(id, sent.message_id, { disable_notification: true }); pinned++; didPin = true; } catch (_) { pinFail++; }
       }
+      if (sent && sent.message_id) await q(`INSERT INTO broadcast_log (batch, chat_id, message_id, pinned) VALUES ($1,$2,$3,$4)`, [batch, id, sent.message_id, didPin]).catch(() => {});
     } catch (_) { fail++; }
     await sleep(pin ? 120 : 60);
   }
-  return ctx.reply(`Broadcast done. Delivered: ${ok} · Failed: ${fail}` + (pin ? `\nPinned: ${pinned} · Could not pin: ${pinFail} (the bot needs pin rights in groups)` : ''));
+  return ctx.reply(`Broadcast done. Delivered: ${ok} · Failed: ${fail}` + (pin ? `\nPinned: ${pinned} · Could not pin: ${pinFail} (the bot needs pin rights in groups)` : '') + `\nTo delete this broadcast from every chat: /delbroadcast`);
 }
+// /delbroadcast : deletes (and unpins) the LAST broadcast from every chat it was sent to
+bot.command(['delbroadcast', 'removebroadcast', 'unbroadcast'], ownerOnly(async (ctx) => {
+  await q(`CREATE TABLE IF NOT EXISTS broadcast_log (batch BIGINT NOT NULL, chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL, pinned BOOLEAN DEFAULT FALSE)`).catch(() => {});
+  const last = (await q(`SELECT MAX(batch) AS b FROM broadcast_log`)).rows[0];
+  if (!last || !last.b) return ctx.reply('No broadcast to delete.');
+  const rows = (await q(`SELECT * FROM broadcast_log WHERE batch=$1`, [last.b])).rows;
+  await ctx.reply(`Deleting the last broadcast from ${rows.length} chats...`);
+  let ok = 0, fail = 0;
+  for (const r of rows) {
+    try {
+      if (r.pinned) await ctx.telegram.unpinChatMessage(Number(r.chat_id), Number(r.message_id)).catch(() => {});
+      await ctx.telegram.deleteMessage(Number(r.chat_id), Number(r.message_id));
+      ok++;
+    } catch (_) { fail++; }
+    await sleep(60);
+  }
+  await q(`DELETE FROM broadcast_log WHERE batch=$1`, [last.b]);
+  return ctx.reply(`Deleted: ${ok} · Failed: ${fail} (old messages or removed chats cannot be deleted)`);
+}));
 bot.command('broadcast', ownerOnly((ctx) => runBroadcast(ctx, false)));
 bot.command(['broadcastpin', 'pinbroadcast', 'bpin'], ownerOnly((ctx) => runBroadcast(ctx, true)));
 
@@ -17176,6 +17199,33 @@ bot.command('dummy', async (ctx) => {
   } catch (e) { console.error('dummy', e); await ctx.reply('Error: ' + e.message); }
 });
 const upsertUserLite = (u) => q(`INSERT INTO users (telegram_id, username, first_name) VALUES ($1,$2,$3) ON CONFLICT (telegram_id) DO NOTHING`, [u.id, u.username || null, u.name || null]).catch(() => {});
+// /dummyadd A @x @y  : add players to a team of the dummy tournament before the match
+bot.command('dummyadd', async (ctx) => {
+  if (!isGroup(ctx)) return;
+  try {
+    const t = (await q(`SELECT * FROM tournaments WHERE name='DUMMY TEST' AND group_chat_id=$1 AND status='ready' AND (host_id=$2 OR $3) ORDER BY id DESC LIMIT 1`, [ctx.chat.id, ctx.from.id, isAdmin(ctx.from.id)])).rows[0];
+    if (!t) return ctx.reply('No dummy tournament here. Create one with /dummy first.');
+    const am = await getActiveMatch(ctx.chat.id);
+    if (am && !['captains', 'waiting'].includes(am.status)) return ctx.reply('The toss is done, so players cannot be added now. Add players before the toss.');
+    const txt = String(ctx.message.text || '').replace(/^\/dummyadd(@\w+)?/i, '').trim();
+    const lm = /^([A-Da-d])\b/.exec(txt);
+    if (!lm) return ctx.reply('Usage: /dummyadd A @user1 @user2   (A, B, C or D = the dummy team)');
+    const capRow = (await q(`SELECT telegram_id FROM tournament_players WHERE tid=$1 AND role='captain' AND team_name=$2`, [t.id, 'Dummy ' + lm[1].toUpperCase()])).rows[0];
+    if (!capRow) return ctx.reply('That dummy team does not exist.');
+    const { found, missing } = await resolveUsers(ctx, txt.slice(1));
+    if (!found.length) return ctx.reply('Tag at least one user.' + (missing.length ? '\nNot found: ' + missing.join(' ') : ''));
+    const added = [], skipped = [];
+    for (const u of found) {
+      const ex = (await q(`SELECT role, owner_id FROM tournament_players WHERE tid=$1 AND telegram_id=$2`, [t.id, u.id])).rows[0];
+      if (ex && (ex.role === 'captain' || (ex.owner_id && Number(ex.owner_id) !== Number(capRow.telegram_id)))) { skipped.push(u.name); continue; }
+      await upsertUserLite(u);
+      await q(`INSERT INTO tournament_players (tid, telegram_id, name, username, role, owner_id, price, state, prole) VALUES ($1,$2,$3,$4,'player',$5,0,'sold','ar')
+               ON CONFLICT (tid, telegram_id) DO UPDATE SET owner_id=EXCLUDED.owner_id, price=0, state='sold'`, [t.id, u.id, u.name || null, u.username || null, capRow.telegram_id]);
+      added.push(u.name);
+    }
+    await ctx.reply(`Dummy ${lm[1].toUpperCase()}: added ${added.join(', ') || 'nobody'}.` + (skipped.length ? `\nAlready in another team (skipped): ${skipped.join(', ')}` : '') + (missing.length ? `\nNot found: ${missing.join(' ')}` : '') + '\nStart with /tmatch DUMMY 1');
+  } catch (e) { console.error('dummyadd', e); await ctx.reply('Error: ' + e.message); }
+});
 bot.command('dummyend', async (ctx) => {
   if (!isGroup(ctx)) return;
   try {
