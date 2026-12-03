@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r177-2026-12-03-cap-live-match'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r178-2026-12-03-toss-button-uuid'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -15885,7 +15885,7 @@ async function tmCreateMatch(telegram, S) {
     `${pe('ok')} <b>BOTH TEAMS CONFIRMED</b>\n<blockquote>${escapeHtml(tm(S.c1))} (${S.sel.a.size}) vs ${escapeHtml(tm(S.c2))} (${S.sel.b.size})</blockquote>${hostTag}, press the button to start the toss.`,
     { parse_mode: 'HTML', ...Markup.inlineKeyboard([[tbtn('START THE TOSS', `tmt:${m.id}`, 'success')]]) });
 }
-bot.action(/^tmt:(\d+)$/, async (ctx) => {
+bot.action(/^tmt:([0-9a-fA-F-]+)$/, async (ctx) => { // match id can be a number or a uuid
   const m = await getMatch(ctx.match[1]);
   if (!m || m.status !== 'captains') return ctx.answerCbQuery('The toss has already started.', { show_alert: true });
   const { rows } = await q(`SELECT t.host_id FROM tour_fixtures f JOIN tournaments t ON t.id=f.tid WHERE f.match_id=$1`, [m.id]);
