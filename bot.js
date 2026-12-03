@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r169-2026-12-03-dummy-mode'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r171-2026-12-03-dummy-teams'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -6376,7 +6376,7 @@ bot.command(['penalties', 'penaltylist', 'plist'], async (ctx) => {
     const m = await getActiveMatch(ctx.chat.id);
     if (!m) return ctx.reply('No active match here.');
     await ensurePenTable();
-    const { rows } = await q(`SELECT * FROM match_penalties WHERE match_id=$1 ORDER BY id`, [m.id]);
+    const { rows } = await q(`SELECT * FROM match_penalties WHERE match_id=$1 ORDER BY id`, [String(m.id)]);
     if (!rows.length) return ctx.reply('No penalties in this match so far.');
     const lines = rows.map((r, i) => `${i + 1}. Team ${r.team}  ${r.delta > 0 ? '+' : ''}${r.delta}  (${r.reason || r.kind})${r.removed ? '  [REMOVED]' : ''}`);
     await ctx.reply(`PENALTIES - this match\n\n${lines.join('\n')}\n\nHost: /rempenalty <number> to remove one.`);
@@ -6390,7 +6390,7 @@ bot.command(['rempenalty', 'removepenalty', 'delpenalty'], async (ctx) => {
     if (Number(ctx.from.id) !== Number(m.host_telegram_id) && !isAdmin(ctx.from.id)) return ctx.reply('Only the host can remove a penalty.');
     const n = parseInt(String(ctx.message.text || '').split(/\s+/)[1], 10);
     await ensurePenTable();
-    const { rows } = await q(`SELECT * FROM match_penalties WHERE match_id=$1 ORDER BY id`, [m.id]);
+    const { rows } = await q(`SELECT * FROM match_penalties WHERE match_id=$1 ORDER BY id`, [String(m.id)]);
     if (!n || n < 1 || n > rows.length) return ctx.reply('Usage: /rempenalty <number>  (see the numbers with /penalties)');
     const r = rows[n - 1];
     if (r.removed) return ctx.reply('That penalty is already removed.');
@@ -6446,12 +6446,13 @@ const dugoutCaption = (p) => `${pe('batsman','🦆')} <b>DUCK OUT</b>\n🎙️ $
 // ─── Penalties ───────────────────────────────────────────
 // Team penalty: -6 from the team's score (works before the team has batted too)
 async function ensurePenTable() {
-  await q(`CREATE TABLE IF NOT EXISTS match_penalties (id SERIAL PRIMARY KEY, match_id INT NOT NULL, team TEXT NOT NULL, delta INT NOT NULL, reason TEXT, kind TEXT, removed BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW())`);
+  await q(`CREATE TABLE IF NOT EXISTS match_penalties (id SERIAL PRIMARY KEY, match_id TEXT NOT NULL, team TEXT NOT NULL, delta INT NOT NULL, reason TEXT, kind TEXT, removed BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT NOW())`);
+  await q(`ALTER TABLE match_penalties ALTER COLUMN match_id TYPE TEXT USING match_id::text`).catch(() => {});
 }
 async function logPenalty(matchId, team, delta, reason, kind) {
   try {
     await ensurePenTable();
-    await q(`INSERT INTO match_penalties (match_id, team, delta, reason, kind) VALUES ($1,$2,$3,$4,$5)`, [matchId, team, delta, String(reason || '').slice(0, 120), kind || 'host']);
+    await q(`INSERT INTO match_penalties (match_id, team, delta, reason, kind) VALUES ($1,$2,$3,$4,$5)`, [String(matchId), team, delta, String(reason || '').slice(0, 120), kind || 'host']);
   } catch (e) { console.error('logPenalty', e.message); }
 }
 // apply an arbitrary run delta to a team (same placement rules as a timeout penalty); used to undo penalties
@@ -15650,7 +15651,7 @@ async function findMatchFor(t, f, teams) {
   if (!s1 || !s2) return null;
   const { rows: ms } = await q(
     `SELECT m.id FROM matches m WHERE m.status='completed' AND m.mode='team' AND m.created_at >= $1
-       AND m.id NOT IN (SELECT match_id FROM tour_fixtures WHERE match_id IS NOT NULL) ORDER BY m.id DESC LIMIT 60`, [f.created_at || t.league_at || t.created_at]);
+       AND m.id::text NOT IN (SELECT match_id FROM tour_fixtures WHERE match_id IS NOT NULL) ORDER BY m.id DESC LIMIT 60`, [f.created_at || t.league_at || t.created_at]);
   for (const m of ms) {
     const { rows: mps } = await q(`SELECT telegram_id, team_label FROM match_players WHERE match_id=$1`, [m.id]);
     if (labelsFor(mps, s1, s2)) return m.id;
@@ -16323,7 +16324,7 @@ bot.action(/^lt:(\d+)(?::([a-z])(\d*))?$/, async (ctx) => {
       text = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}\n<i>Win = 2 points · tie = 1 point</i>\n\n` + (tb.length ? tb.map((r, i) => `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b></blockquote>`).join('') : 'No teams yet.');
     } else if (k === 'l') {
       const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
-      const rows = (await q(`SELECT f.no, f.t1, f.t2, m.status FROM tour_fixtures f JOIN matches m ON m.id=f.match_id WHERE f.tid=$1 AND m.status IN ('captains','toss','innings1','innings2') ORDER BY f.no`, [t.id]).catch(() => ({ rows: [] }))).rows;
+      const rows = (await q(`SELECT f.no, f.t1, f.t2, m.status FROM tour_fixtures f JOIN matches m ON m.id::text=f.match_id WHERE f.tid=$1 AND m.status IN ('captains','toss','innings1','innings2') ORDER BY f.no`, [t.id]).catch(() => ({ rows: [] }))).rows;
       text = `🔴 <b>LIVE MATCHES</b> · ${escapeHtml(t.name)}\n\n` + (rows.length ? rows.map((r) => `<blockquote>#${r.no}  <b>${escapeHtml(capName(caps, r.t1))}</b> vs <b>${escapeHtml(capName(caps, r.t2))}</b>\n${r.status === 'innings2' ? 'Second innings' : r.status === 'innings1' ? 'First innings' : 'Starting'}</blockquote>`).join('') : 'No match is being played right now.');
     } else text = await tourText(t);
     const pages = k === 's' ? await schedulePages(t) : htmlPages(text);
@@ -16369,7 +16370,7 @@ async function fixtureOfMatch(m) {
   const { rows: mps } = await q(`SELECT telegram_id, team_label FROM match_players WHERE match_id=$1`, [m.id]);
   for (const t of ts) {
     const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND status IN ('pending','postponed') ORDER BY no`, [t.id])).rows;
-    const linked = fx.find((f) => Number(f.match_id) === Number(m.id));
+    const linked = fx.find((f) => String(f.match_id) === String(m.id));
     if (linked) return { t, f: linked };
     const teams = await teamSets(t.id);
     for (const f of fx) {
@@ -16516,11 +16517,11 @@ bot.command(['points', 'ptable', 'standings'], async (ctx) => {
   return ctx.reply(s, trep(ctx));
 });
 async function tourStats(t) {
-  const ids = (await q(`SELECT match_id FROM tour_fixtures WHERE tid=$1 AND status='done' AND match_id IS NOT NULL`, [t.id])).rows.map((r) => Number(r.match_id));
+  const ids = (await q(`SELECT match_id FROM tour_fixtures WHERE tid=$1 AND status='done' AND match_id IS NOT NULL`, [t.id])).rows.map((r) => String(r.match_id));
   if (!ids.length) return [];
-  const bat = (await q(`SELECT mp.telegram_id AS id, SUM(bs.runs)::int AS runs, MAX(bs.runs)::int AS hs, SUM(bs.fours)::int AS fours, SUM(bs.sixes)::int AS sixes FROM batting_stats bs JOIN match_players mp ON mp.id=bs.player_id JOIN innings i ON i.id=bs.innings_id WHERE i.match_id = ANY($1::bigint[]) AND mp.telegram_id>0 GROUP BY 1`, [ids])).rows;
-  const bbr = (await q(`SELECT mp.telegram_id AS id, x.wickets AS w, x.runs_conceded AS r FROM bowling_stats x JOIN match_players mp ON mp.id=x.player_id JOIN innings i ON i.id=x.innings_id WHERE i.match_id = ANY($1::bigint[]) AND mp.telegram_id>0 AND x.balls_bowled>0`, [ids])).rows;
-  const bwl = (await q(`SELECT mp.telegram_id AS id, SUM(x.wickets)::int AS wkts FROM bowling_stats x JOIN match_players mp ON mp.id=x.player_id JOIN innings i ON i.id=x.innings_id WHERE i.match_id = ANY($1::bigint[]) AND mp.telegram_id>0 GROUP BY 1`, [ids])).rows;
+  const bat = (await q(`SELECT mp.telegram_id AS id, SUM(bs.runs)::int AS runs, MAX(bs.runs)::int AS hs, SUM(bs.fours)::int AS fours, SUM(bs.sixes)::int AS sixes FROM batting_stats bs JOIN match_players mp ON mp.id=bs.player_id JOIN innings i ON i.id=bs.innings_id WHERE i.match_id::text = ANY($1::text[]) AND mp.telegram_id>0 GROUP BY 1`, [ids])).rows;
+  const bbr = (await q(`SELECT mp.telegram_id AS id, x.wickets AS w, x.runs_conceded AS r FROM bowling_stats x JOIN match_players mp ON mp.id=x.player_id JOIN innings i ON i.id=x.innings_id WHERE i.match_id::text = ANY($1::text[]) AND mp.telegram_id>0 AND x.balls_bowled>0`, [ids])).rows;
+  const bwl = (await q(`SELECT mp.telegram_id AS id, SUM(x.wickets)::int AS wkts FROM bowling_stats x JOIN match_players mp ON mp.id=x.player_id JOIN innings i ON i.id=x.innings_id WHERE i.match_id::text = ANY($1::text[]) AND mp.telegram_id>0 GROUP BY 1`, [ids])).rows;
   const names = new Map((await tourPlayers(t.id)).map((p) => [Number(p.telegram_id), tName(p)]));
   const m = new Map();
   const get = (id) => { id = Number(id); if (!m.has(id)) m.set(id, { id, name: names.get(id) || 'Player', runs: 0, wkts: 0, hs: 0, fours: 0, sixes: 0, bw: 0, br: 0 }); return m.get(id); };
@@ -16599,6 +16600,7 @@ async function initR83() {
   await q(`UPDATE tournament_players tp SET team_no = x.rn FROM (SELECT tid, telegram_id, ROW_NUMBER() OVER (PARTITION BY tid ORDER BY telegram_id) AS rn FROM tournament_players WHERE role='captain') x WHERE tp.tid=x.tid AND tp.telegram_id=x.telegram_id AND tp.team_no IS NULL`);
   await q(`CREATE TABLE IF NOT EXISTS tour_fixtures (id BIGSERIAL PRIMARY KEY, tid BIGINT NOT NULL, no INT NOT NULL, round INT NOT NULL, t1 BIGINT NOT NULL, t2 BIGINT NOT NULL, match_id BIGINT, status TEXT NOT NULL DEFAULT 'pending', winner BIGINT)`);
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`).catch(() => {});
+  await q(`ALTER TABLE tour_fixtures ALTER COLUMN match_id TYPE TEXT USING match_id::text`).catch((e) => console.error('fixtures match_id->text:', e.message));
 }
 
 // ── tunnel link watcher: DMs the bot admins when the quick-tunnel link changes ──
@@ -17112,6 +17114,43 @@ bot.command('dummy', async (ctx) => {
     const txt = String(ctx.message.text || '').replace(/^\/dummy(@\w+)?/i, '').trim();
     const nm = /^(\d)\b/.exec(txt);
     const N = nm ? Math.max(2, Math.min(4, parseInt(nm[1], 10))) : 2;
+    // team syntax: /dummy @capA @a2 @a3 | @capB @b2 @b3 [| @capC ...]  (first person of each group is the captain)
+    if (txt.includes('|')) {
+      const groups = txt.split('|').map((x) => x.trim()).filter(Boolean).slice(0, 4);
+      if (groups.length < 2) return ctx.reply('Need at least 2 groups separated by |');
+      const rr = await resolveUsers(ctx, txt.replace(/\|/g, ' '));
+      const used = new Set(), teams = [];
+      for (const g of groups) {
+        const toks = g.split(/[\s,]+/).filter(Boolean);
+        const mem = [];
+        for (const tk of toks) {
+          const u = rr.found.find((f) => String(f.id) === tk || (tk[0] === '@' && (f.username || '').toLowerCase() === tk.slice(1).toLowerCase()));
+          if (u && !used.has(u.id)) { used.add(u.id); mem.push(u); }
+        }
+        if (mem.length < 2) return ctx.reply(`Each team needs at least 2 players (captain + 1). Check: ${g.slice(0, 60)}${rr.missing.length ? '\nNot found: ' + rr.missing.join(' ') : ''}`);
+        teams.push(mem);
+      }
+      const { rows: tr } = await q(`INSERT INTO tournaments (group_chat_id, group_title, name, host_id, status, tmode) VALUES ($1,$2,$3,$4,'ready','manual') RETURNING *`,
+        [ctx.chat.id, ctx.chat.title || null, 'DUMMY TEST', ctx.from.id]);
+      const t = tr[0];
+      for (let i = 0; i < teams.length; i++) {
+        const nmT = 'Dummy ' + String.fromCharCode(65 + i);
+        await upsertUserLite(teams[i][0]); await addCaptain(t, teams[i][0], nmT);
+        for (const u of teams[i].slice(1)) {
+          await upsertUserLite(u);
+          await q(`INSERT INTO tournament_players (tid, telegram_id, name, username, role, owner_id, price, state, prole) VALUES ($1,$2,$3,$4,'player',$5,0,'sold','ar')
+                   ON CONFLICT (tid, telegram_id) DO UPDATE SET owner_id=EXCLUDED.owner_id, price=0, state='sold'`, [t.id, u.id, u.name || null, u.username || null, teams[i][0].id]);
+        }
+      }
+      let no = 0; const fl = [];
+      for (let i = 0; i < teams.length; i++) for (let j = i + 1; j < teams.length; j++) {
+        no++;
+        await q(`INSERT INTO tour_fixtures (tid, no, round, t1, t2, grp) VALUES ($1,$2,1,$3,$4,NULL)`, [t.id, no, teams[i][0].id, teams[j][0].id]);
+        fl.push(`#${no} Dummy ${String.fromCharCode(65 + i)} vs Dummy ${String.fromCharCode(65 + j)}`);
+      }
+      return ctx.reply(`DUMMY TOURNAMENT READY (T${t.id})\n\n` + teams.map((m2, i) => `Dummy ${String.fromCharCode(65 + i)}: ${m2.map((u, k) => u.name + (k ? '' : ' (captain)')).join(', ')}`).join('\n') +
+        `\n\nMatches:\n${fl.join('\n')}\n\nPlay: /tmatch DUMMY 1\nDelete when done: /dummyend`);
+    }
     const { found, missing } = await resolveUsers(ctx, txt.replace(/^\d\b/, ''));
     const you = { id: ctx.from.id, username: ctx.from.username || null, name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || ctx.from.username || String(ctx.from.id) };
     const people = [you, ...found.filter((u) => u.id !== you.id)];
