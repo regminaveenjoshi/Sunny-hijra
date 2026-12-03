@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r176-2026-12-03-pro-commentary'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r177-2026-12-03-cap-live-match'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -17380,6 +17380,20 @@ manCmd('cap', async (ctx) => {
     return ctx.reply(`👑 Team <b>${escapeHtml(team.slice(0, 24))}</b> created. Captain: <b>${escapeHtml(u.name)}</b>\nNow add players: /sq ${escapeHtml(team)} id id id`, trep(ctx));
   }
   await ensurePlayerRow(t, u);
+  // a match of this team that is running right now: its captain changes too (the new captain must be in the match XI)
+  let liveNote = '';
+  try {
+    const lf = (await q(`SELECT f.t1, f.match_id FROM tour_fixtures f JOIN matches m ON m.id::text=f.match_id WHERE f.tid=$1 AND (f.t1=$2 OR f.t2=$2) AND m.status NOT IN ('completed','cancelled')`, [t.id, old.telegram_id])).rows[0];
+    if (lf) {
+      const L = Number(lf.t1) === Number(old.telegram_id) ? 'A' : 'B';
+      const inXI = (await q(`SELECT 1 FROM match_players WHERE match_id=$1 AND telegram_id=$2 AND team_label=$3`, [lf.match_id, u.id, L])).rows[0];
+      if (inXI) {
+        await q(`UPDATE match_teams SET captain_id=$3 WHERE match_id=$1 AND team_label=$2`, [lf.match_id, L, u.id]);
+        await q(`UPDATE match_players SET is_captain=(telegram_id=$3) WHERE match_id=$1 AND team_label=$2`, [lf.match_id, L, u.id]);
+        liveNote = `\nThe live match captain is changed too.`;
+      } else liveNote = `\n${escapeHtml(u.name)} is not in the playing XI of the live match, so that match keeps its old captain (use /setcap_${L.toLowerCase()} after adding him).`;
+    }
+  } catch (e) { console.error('cap live:', e.message); }
   // fixtures follow the captain id, so the schedule and past results stay with the team
   await q(`UPDATE tour_fixtures SET t1=$3 WHERE tid=$1 AND t1=$2`, [t.id, old.telegram_id, u.id]);
   await q(`UPDATE tour_fixtures SET t2=$3 WHERE tid=$1 AND t2=$2`, [t.id, old.telegram_id, u.id]);
@@ -17388,7 +17402,7 @@ manCmd('cap', async (ctx) => {
   await q(`UPDATE tournament_players SET role='captain', team_no=$3, team_name=$4, logo_id=$5, grp=$6, vc_id=$7, purse=$8, owner_id=NULL, price=NULL, state='registered' WHERE tid=$1 AND telegram_id=$2`,
     [t.id, u.id, old.team_no, old.team_name, old.logo_id, old.grp, old.vc_id, old.purse]);
   await q(`UPDATE tournament_players SET role='player', owner_id=$3, price=0, state='sold', team_no=NULL, team_name=NULL, logo_id=NULL, grp=NULL, vc_id=NULL, purse=NULL WHERE tid=$1 AND telegram_id=$2`, [t.id, old.telegram_id, u.id]);
-  return ctx.reply(`👑 <b>${escapeHtml(u.name)}</b> is now the captain of <b>${escapeHtml(tm(old))}</b>. ${escapeHtml(tName(old))} stays in the squad.`, trep(ctx));
+  return ctx.reply(`👑 <b>${escapeHtml(u.name)}</b> is now the captain of <b>${escapeHtml(tm(old))}</b>. ${escapeHtml(tName(old))} stays in the squad.${liveNote}`, trep(ctx));
 });
 manCmd('vc', async (ctx) => {
   const t = await manualCtx(ctx); if (!t) return;
