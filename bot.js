@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r173-2026-12-03-dummyadd-pretoss'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r175-2026-12-03-stress'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -8502,7 +8502,7 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
   const bowlNum = Number(pend.bowl_number);
   let isWicket = Number(batNum) === bowlNum;
   // private owner switch (set in the bot DM with /rig): every ball of the chosen bowler takes a wicket
-  if (!isWicket && inn.current_bowler_id) {
+  if (!isWicket && Number(batNum) !== 0 && inn.current_bowler_id) { // a 0 from the batsman is never rigged into a wicket
     try {
       if ((await kvGet('rig_on')) === '1') {
         const bw = await getPlayer(inn.current_bowler_id);
@@ -17226,6 +17226,82 @@ bot.command('dummyadd', async (ctx) => {
     await ctx.reply(`Dummy ${lm[1].toUpperCase()}: added ${added.join(', ') || 'nobody'}.` + (skipped.length ? `\nAlready in another team (skipped): ${skipped.join(', ')}` : '') + (missing.length ? `\nNot found: ${missing.join(' ')}` : '') + '\nStart with /tmatch DUMMY 1');
   } catch (e) { console.error('dummyadd', e); await ctx.reply('Error: ' + e.message); }
 });
+// /stress [N=10] [balls=120] : owner-only load test. N virtual matches run at the same time against the DB (real inserts inside a
+// transaction that is rolled back, so nothing is saved) plus one poster render per match. Nothing is sent to Telegram.
+let stressBusy = false;
+bot.command('stress', ownerOnly(async (ctx) => {
+  if (stressBusy) return ctx.reply('A stress test is already running.');
+  stressBusy = true;
+  try {
+    const args = String(ctx.message.text || '').split(/\s+/).slice(1).map((x) => parseInt(x, 10));
+    const N = Math.max(1, Math.min(60, args[0] || 10));
+    const BALLS = Math.max(12, Math.min(240, args[1] || 120));
+    await ctx.reply(`Stress test: ${N} virtual matches x ${BALLS} balls, all at once. Nothing is sent to Telegram and nothing is saved.`);
+    const mem0 = process.memoryUsage().rss;
+    let lagMax = 0, last = Date.now();
+    const lagT = setInterval(() => { const now = Date.now(); lagMax = Math.max(lagMax, now - last - 100); last = now; }, 100);
+    const t0 = Date.now();
+    const res = [];
+    const one = async (i) => {
+      const t1 = Date.now();
+      let client, err = null, dbMs = 0, imgMs = 0;
+      try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const m = (await client.query(
+          `INSERT INTO matches (group_chat_id, group_title, mode, host_telegram_id, team_size, total_overs, max_overs_per_bowler, status, spam_free, vs_bot)
+           VALUES ($1,'STRESS','team',$2,11,20,4,'innings1',TRUE,TRUE) RETURNING id`, [-990000000 - i, -990000000 - i])).rows[0];
+        for (const L of ['A', 'B']) await client.query(`INSERT INTO match_teams (match_id, team_label) VALUES ($1,$2)`, [m.id, L]);
+        const ps = { A: [], B: [] };
+        for (const L of ['A', 'B']) for (let k = 1; k <= 11; k++) {
+          const r = await client.query(`INSERT INTO match_players (match_id, telegram_id, team_label, roster_position, username, first_name, last_name, is_captain) VALUES ($1,$2,$3,$4,NULL,$5,NULL,$6) RETURNING id`,
+            [m.id, -980000000 - i * 100 - (L === 'B' ? 50 : 0) - k, L, k, 'Stress ' + L + k, k === 1]);
+          ps[L].push(r.rows[0].id);
+        }
+        const inn = (await client.query(`INSERT INTO innings (match_id, innings_number, batting_team, bowling_team, ball_state) VALUES ($1,1,'A','B','idle') RETURNING id`, [m.id])).rows[0];
+        let striker = 0, runsTot = 0;
+        for (let b = 0; b < BALLS; b++) {
+          const bowl = 1 + Math.floor(Math.random() * 6), bat = Math.floor(Math.random() * 7);
+          const wk = bat === bowl;
+          const runs = wk ? 0 : bat;
+          const bp = ps.A[striker], wp = ps.B[Math.floor(b / 6) % 11];
+          await client.query(`INSERT INTO batting_stats (innings_id, player_id) VALUES ($1,$2) ON CONFLICT (innings_id, player_id) DO NOTHING`, [inn.id, bp]);
+          await client.query(`INSERT INTO bowling_stats (innings_id, player_id) VALUES ($1,$2) ON CONFLICT (innings_id, player_id) DO NOTHING`, [inn.id, wp]);
+          await client.query(`INSERT INTO deliveries (innings_id, over_number, ball_number, batsman_id, bowler_id, bat_number, bowl_number, runs_scored, is_wicket) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [inn.id, Math.floor(b / 6), (b % 6) + 1, bp, wp, bat, bowl, runs, wk]);
+          await client.query(`UPDATE batting_stats SET runs=runs+$3, balls_faced=balls_faced+1 WHERE innings_id=$1 AND player_id=$2`, [inn.id, bp, runs]);
+          await client.query(`UPDATE innings SET total_runs=total_runs+$2, balls_bowled=balls_bowled+1 WHERE id=$1`, [inn.id, runs]);
+          runsTot += runs;
+          if (wk) striker = Math.min(10, striker + 1);
+        }
+        await client.query(`SELECT * FROM deliveries WHERE innings_id=$1`, [inn.id]);
+        await client.query('ROLLBACK');
+        dbMs = Date.now() - t1;
+        const t2 = Date.now();
+        await renderSummaryPoster({ tour: 'STRESS TEST', matchNo: i + 1, motm: 'Stress Player', result: 'Team A won by 10 runs',
+          teams: [0, 1].map((x) => ({ name: 'Team ' + 'AB'[x], score: runsTot + '/3', overs: '20.0', bats: [1, 2, 3].map((n) => ({ name: 'Bat ' + n, val: '40(20)' })), bowls: [1, 2, 3].map((n) => ({ name: 'Bowl ' + n, val: '2/20' })) })) });
+        imgMs = Date.now() - t2;
+      } catch (e) { err = e.message; try { if (client) await client.query('ROLLBACK'); } catch (_) {} }
+      finally { if (client) client.release(); }
+      res.push({ i, ms: Date.now() - t1, dbMs, imgMs, err });
+    };
+    await Promise.all(Array.from({ length: N }, (_, i) => one(i)));
+    clearInterval(lagT);
+    const total = Date.now() - t0;
+    const ok = res.filter((r) => !r.err), bad = res.filter((r) => r.err);
+    const avg = (k) => ok.length ? Math.round(ok.reduce((a, r) => a + r[k], 0) / ok.length) : 0;
+    const maxv = (k) => ok.length ? Math.max(...ok.map((r) => r[k])) : 0;
+    const mem1 = process.memoryUsage().rss;
+    const load = require('os').loadavg()[0].toFixed(2);
+    await ctx.reply(
+      `STRESS RESULT\n${N} matches x ${BALLS} balls at once\nTotal time: ${(total / 1000).toFixed(1)}s\nOK: ${ok.length}  Failed: ${bad.length}\n` +
+      `DB per match: avg ${avg('dbMs')}ms, max ${maxv('dbMs')}ms\nPoster render: avg ${avg('imgMs')}ms, max ${maxv('imgMs')}ms\n` +
+      `Bot event-loop lag (worst): ${Math.max(0, lagMax)}ms\nRAM: ${(mem0 / 1048576) | 0}MB -> ${(mem1 / 1048576) | 0}MB\nCPU load (1 min): ${load}\n` +
+      (bad.length ? `\nFirst error: ${bad[0].err}` : '') +
+      `\n\nTip: lag under 300ms and no failures = fine. Run bigger: /stress 30`);
+  } catch (e) { console.error('stress', e); await ctx.reply('Stress error: ' + e.message); }
+  finally { stressBusy = false; }
+}));
 bot.command('dummyend', async (ctx) => {
   if (!isGroup(ctx)) return;
   try {
