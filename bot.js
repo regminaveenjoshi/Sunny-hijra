@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r190-2026-12-04-tmatch-explicit'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r191-2026-12-04-tmatch-anyone'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -15935,7 +15935,7 @@ async function tmMine(ts, uid, byId, open) {
   const mine = [];
   for (const t of ts) {
     const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
-    const host = isAdmin(uid) || Number(t.host_id) === uid;
+    const host = open || isAdmin(uid) || Number(t.host_id) === uid; // explicit name/id + match no: anyone can start
     // an explicit "/tmatch <tournament> <no>" can also be started by a captain / VC of that match
     const myTeams = open ? caps.filter((c) => Number(c.telegram_id) === uid || Number(c.vc_id || 0) === uid).map((c) => Number(c.telegram_id)) : [];
     if (!host && !myTeams.length) continue;
@@ -15999,7 +15999,7 @@ bot.command(['tmatch', 'tourmatch'], async (ctx) => {
   }
   let pick = null;
   const mine = await tmMine(tsF, uid, byId, !!((tslug || byId) && no));
-  if (!mine.length) return ctx.reply(`${pe('no')} You have no pending match to start. Only the tournament host or bot owner can start from the menu. A captain or VC can start with /tmatch &lt;tournament name&gt; &lt;match no&gt;, for example /tmatch MPL 1.`, trep(ctx));
+  if (!mine.length) return ctx.reply(`${pe('no')} You have no pending match to start. Only the tournament host or bot owner can start from the menu. Anyone can start with /tmatch &lt;tournament name&gt; &lt;match no&gt;, for example /tmatch MPL 1.`, trep(ctx));
   if (no) pick = mine.find((x) => Number(x.f.no) === no);
   else if (mine.length === 1) pick = mine[0];
   if (!pick) return ctx.reply(`${pe('list')} <b>Choose the match</b>\n<i>${escapeHtml(mine[0].t.name)}</i>\nYou can also send /tmatch &lt;tournament name&gt; &lt;match no&gt;, for example /tmatch ${escapeHtml(mine[0].t.name)} ${mine[0].f.no}`, { parse_mode: 'HTML', ...tmMatchButtons(mine, uid) });
