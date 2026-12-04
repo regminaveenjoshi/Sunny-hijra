@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r193-2026-12-04-host-digest'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r195-2026-12-04-vote-resend'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -114,7 +114,7 @@ const fixUtf = (v) => (typeof v === 'string' ? v.replace(LONE_SURR, '') : v);
     return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`Telegram ${method} timed out`)), ms).unref())]);
   };
 }
-bot.use(typoMw);
+// typo auto-correct disabled (typoMw kept for reference)
 bot.use((ctx, next) => impactReplyMw(ctx, next));
 bot.use(r50Gate); // ban list + owner feedback replies (defined below)
 // /Store, /SHOP, /Bat … → the command word is read in lower case
@@ -5036,7 +5036,14 @@ async function changeCap(ctx, labelArg) {
     if (!label) return ctx.reply('Usage: /changecap_a  or  /changecap_b');
     if (m.vs_bot && label === 'B') return ctx.reply('🤖 Team B is the bot team');
     if (!isHost && (!me || me.team_label !== label)) return ctx.reply(`❌ Only joined Team ${label} players can change their captain`);
-    if (capVotes.has(capKey(m.id, label))) return ctx.reply('🗳 A captain vote is already running.');
+    if (capVotes.has(capKey(m.id, label))) {
+      // same vote is already running: move its message to the bottom instead of refusing
+      const ov = capVotes.get(capKey(m.id, label));
+      try { await ctx.telegram.deleteMessage(ov.chatId, ov.msgId); } catch (_) {}
+      const ns = await ctx.reply(capVoteText(label, ov), { parse_mode: 'HTML', ...capKb(m, label, ov) });
+      ov.msgId = ns.message_id;
+      return;
+    }
     const pl = await getPlayers(m.id, label);
     if (!pl.length) return ctx.reply(`❌ Team ${label} has no players`);
 
@@ -7152,7 +7159,17 @@ bot.command(['changehost', 'votehost'], async (ctx) => {
     const me = await getPlayerByTg(m.id, ctx.from.id);
     const hostNow = Number(m.host_telegram_id) === ctx.from.id;
     if (!me && !hostNow) return ctx.reply('❌ Only players of this match can start a host vote');
-    if (hostVotes.has(mkey(m.id))) return ctx.reply('🗳 A host vote is already running.');
+    if (hostVotes.has(mkey(m.id))) {
+      // same vote is already running: move its message to the bottom instead of refusing
+      const ov = hostVotes.get(mkey(m.id));
+      try { await ctx.telegram.deleteMessage(ov.chatId, ov.msgId); } catch (_) {}
+      const kb = ov.phase === 'claim'
+        ? Markup.inlineKeyboard([[btn('𝗕𝗲𝗰𝗼𝗺𝗲 𝗛𝗼𝘀𝘁', `hc:${m.id}`, 'crown', 'success')]])
+        : Markup.inlineKeyboard([[btn('𝗩𝗼𝘁𝗲 𝘁𝗼 𝗰𝗵𝗮𝗻𝗴𝗲 𝗵𝗼𝘀𝘁', `hv:${m.id}`, 'people', 'primary')]]);
+      const ns = await ctx.reply(await voteText(m, ov), { parse_mode: 'Markdown', ...kb });
+      ov.msgId = ns.message_id;
+      return;
+    }
     if (hostNow) {
       // the host hands over himself: no voting
       const targets = parseAddTargets(ctx);
@@ -17410,7 +17427,9 @@ async function sendReminder(t, f, stage, setNote) {
     return cid > 0 ? `<a href="tg://user?id=${useId}">${escapeHtml(tName(who))}</a>` : escapeHtml(tm(S.c));
   };
   const when = fmtIst(f.start_at);
-  const lead = setNote ? 'Your match time has been set.' : stage === 60 ? 'Your match starts in <b>1 hour</b>.' : stage === 15 ? 'Your match starts in <b>15 minutes</b>. Finalise your playing XI.' : 'It is <b>match time</b>. Please come online now.';
+  const left = Math.round((new Date(f.start_at).getTime() - Date.now()) / 60000);
+  const human = left >= 60 ? `${Math.floor(left / 60)} hour${Math.floor(left / 60) === 1 ? '' : 's'}${left % 60 >= 5 ? ' ' + (left % 60) + ' minutes' : ''}` : `${Math.max(left, 1)} minutes`;
+  const lead = setNote ? 'Your match time has been set. Please be ready.' : left <= 2 ? 'It is <b>match time</b>. Please come online now.' : `Your match starts in <b>${human}</b>.${left <= 60 ? ' Finalise your playing XI.' : ''}`;
   const text = `⏰ <b>MATCH ${setNote ? 'TIME' : 'REMINDER'}</b> · ${escapeHtml(t.name)} · #${f.no}\n<blockquote>${escapeHtml(tm(A.c))} vs ${escapeHtml(tm(B.c))}</blockquote>` +
     `Your match time is <b>${when}</b>.\n${lead}\n\nCaptains: ${await mention(A)} &amp; ${await mention(B)}`;
   const btns = [];
@@ -17429,10 +17448,10 @@ async function sendReminder(t, f, stage, setNote) {
 async function remindTick() {
   try {
     await timeInit();
-    const { rows } = await q(`SELECT * FROM tour_fixtures WHERE status='pending' AND start_at IS NOT NULL AND start_at <= NOW() + INTERVAL '61 minutes' AND start_at > NOW() - INTERVAL '30 minutes'`);
+    const { rows } = await q(`SELECT * FROM tour_fixtures WHERE status='pending' AND start_at IS NOT NULL AND start_at <= NOW() + INTERVAL '601 minutes' AND start_at > NOW() - INTERVAL '30 minutes'`);
     for (const f of rows) {
       const mins = (new Date(f.start_at).getTime() - Date.now()) / 60000;
-      const due = [[60, 1], [15, 2], [0, 4]].filter(([m, bit]) => mins <= m && !(Number(f.rem_sent) & bit));
+      const due = [[600, 1], [300, 2], [60, 4], [0, 8]].filter(([m, bit]) => mins <= m && !(Number(f.rem_sent) & bit));
       if (!due.length) continue;
       const mask = due.reduce((a, [, b]) => a | b, 0);
       const upd = await q(`UPDATE tour_fixtures SET rem_sent = rem_sent | $2 WHERE id=$1 AND (rem_sent & $2) <> $2 RETURNING id`, [f.id, mask]);
@@ -17502,10 +17521,32 @@ bot.command(['matchtime', 'settime', 'changetime', 'mtime', 'edittime'], async (
     if (!when) return ctx.reply('I could not read that time.\nExamples: 7:30 pm · 19:30 · tomorrow 9pm · 05 Dec 8:15 pm');
     await q(`UPDATE tour_fixtures SET start_at=$2, rem_sent=0 WHERE id=$1`, [f.id, when]);
     const f2 = { ...f, start_at: when };
-    await ctx.reply(`⏰ Match #${no} time set: <b>${fmtIst(when)}</b>\nReminders: 1 hour before, 15 minutes before and at match time.`, { parse_mode: 'HTML' });
+    await ctx.reply(`⏰ Match #${no} time set: <b>${fmtIst(when)}</b>\nReminders: 10 hours, 5 hours, 1 hour before and at match time.`, { parse_mode: 'HTML' });
     const ch = await sendReminder(t, f2, 0, true);
     if (!ch) await ctx.reply('No group has 70% of both teams (with both captains or VCs present), so the captains were told in DM. Add a group with /remindgc inside it.');
   } catch (e) { console.error('matchtime:', e.message); ctx.reply('Error: ' + e.message); }
+});
+
+// /remind <tournament> <match no>  -> host sends the reminder right now
+bot.command(['remind', 'remindnow'], async (ctx) => {
+  try {
+    await timeInit();
+    const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
+    let k = 0; const nameParts = [];
+    while (k < tok.length && !/^#?\d{1,3}$/.test(tok[k])) nameParts.push(tok[k++]);
+    if (k >= tok.length) return ctx.reply('Usage: /remind &lt;tournament&gt; &lt;match no&gt;\nExample: /remind MPL 1', { parse_mode: 'HTML' });
+    const no = parseInt(tok[k].replace('#', ''), 10);
+    const ts = await timeTour(ctx, nameParts.join(' '));
+    if (!ts.length) return ctx.reply('Only the tournament host or the bot owner can send reminders.');
+    const t = ts[0];
+    const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2`, [t.id, no])).rows[0];
+    if (!f) return ctx.reply(`Match #${no} was not found in ${t.name}.`);
+    if (f.status !== 'pending') return ctx.reply(`Match #${no} is already finished.`);
+    if (!f.start_at) return ctx.reply(`Set the time first: /matchtime ${t.name} ${no} 7:30 pm`);
+    const ch = await sendReminder(t, f, -1, false);
+    if (!ch) return ctx.reply('No group has 70% of both teams, so the captains were reminded in DM.');
+    if (Number(ch) !== Number(ctx.chat.id)) return ctx.reply('Reminder sent.');
+  } catch (e) { console.error('remind:', e.message); ctx.reply('Error: ' + e.message); }
 });
 // run inside a GC: adds it to the groups the bot may use for reminders (the 70% check still applies)
 bot.command(['remindgc', 'reminderchat'], async (ctx) => {
@@ -17514,8 +17555,10 @@ bot.command(['remindgc', 'reminderchat'], async (ctx) => {
     await timeInit();
     const ts = await timeTour(ctx, '');
     if (!ts.length) return ctx.reply('Only the tournament host or the bot owner can do this.');
-    const arg = cmdArgs(ctx).trim().toLowerCase();
+    const argRaw = cmdArgs(ctx).trim();
+    const arg = argRaw.toLowerCase();
     const out = [];
+    if (/^https:\/\/t\.me\/\S+$/i.test(argRaw)) for (const t of ts) await q(`UPDATE tournaments SET gc_link=$2 WHERE id=$1`, [t.id, argRaw]); // a link also becomes the Join Group button
     for (const t of ts) {
       let list = String(t.remind_chats || '').split(',').filter(Boolean);
       if (arg === 'clear') list = [];
