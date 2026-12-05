@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r204-2026-12-05-time-only-mass-boards'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r209-2026-12-05-any-gc-menus'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -118,6 +118,38 @@ const fixUtf = (v) => (typeof v === 'string' ? v.replace(LONE_SURR, '') : v);
 bot.use((ctx, next) => impactReplyMw(ctx, next));
 bot.use((ctx, next) => gcReplyMw(ctx, next));
 bot.use(r50Gate); // ban list + owner feedback replies (defined below)
+// menus belong to the person who sent the command: anybody else gets told to use their own buttons
+const OWNED_MENU = /^(lt|sch|schl|tst|sqt|sql|sqc|brd|tcm):/;
+bot.use(async (ctx, next) => {
+  try {
+    const cq = ctx.callbackQuery;
+    if (cq && cq.data && OWNED_MENU.test(cq.data) && cq.message && cq.message.reply_to_message && cq.message.reply_to_message.from) {
+      const owner = cq.message.reply_to_message.from;
+      if (!owner.is_bot && Number(owner.id) !== Number(ctx.from.id) && !isAdmin(ctx.from.id)) {
+        return ctx.answerCbQuery('Use your own buttons. Send the command yourself.', { show_alert: true }).catch(() => {});
+      }
+    }
+  } catch (_) {}
+  return next();
+});
+// while a /tmatch is being set up (playing XI not confirmed yet) no other match can be started in that group
+const NEW_GAME_CMDS = new Set(['start', 'newmatch', 'solo', 'startsolo', 'vsbot', 'vsbotsolo', 'startteam', 'botteam']);
+bot.use(async (ctx, next) => {
+  try {
+    const txt = ctx.message && ctx.message.text;
+    if (txt && txt[0] === '/' && ctx.chat && ctx.chat.id < 0) {
+      const cmd = txt.slice(1).split(/[\s@]/)[0].toLowerCase();
+      if (NEW_GAME_CMDS.has(cmd) && typeof tmSess !== 'undefined') {
+        for (const S of tmSess.values()) {
+          if (S.chatId === ctx.chat.id && !S.made) {
+            return ctx.reply('A tournament match is being set up in this group. Please finish it first. No other match can be started here until it ends.');
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  return next();
+});
 // /Store, /SHOP, /Bat … → the command word is read in lower case
 bot.use(async (ctx, next) => {
   try {
@@ -3231,23 +3263,33 @@ function spamFreeOn(m) {
   return v === true || v === 1 || v === 't' || v === '1';
 }
 
-// Hat-trick ball: the current bowler took wickets with his previous two deliveries
-async function isHatTrickBall(inn, bowlerTg) {
-  // true when the last two deliveries of this innings were both wickets by the bowler who is bowling the next ball
+// Hat-trick: counted per bowler over HIS OWN consecutive deliveries (other bowlers' overs in between do not break it).
+// Wickets 3, 6, 9... in a row are hat-tricks; the 4th and 5th are not.
+const isWk = (r) => r.is_wicket === true || r.is_wicket === 1 || r.is_wicket === 't' || r.is_wicket === 'true';
+async function bowlerWktStreak(inn, bowlerId, bowlerTg) {
   const { rows } = await q(
-    `SELECT d.bowler_id, d.is_wicket, d.bat_number, d.bowl_number, mp.telegram_id AS btg
+    `SELECT d.bowler_id, d.is_wicket, mp.telegram_id AS btg
        FROM deliveries d LEFT JOIN match_players mp ON mp.id = d.bowler_id
-      WHERE d.innings_id=$1 ORDER BY d.over_number DESC, d.ball_number DESC, d.id DESC LIMIT 2`,
+      WHERE d.innings_id=$1 ORDER BY d.over_number DESC, d.ball_number DESC, d.id DESC LIMIT 80`,
     [inn.id]
   );
-  if (rows.length < 2) return false;
+  let n = 0;
+  for (const r of rows) {
+    const mine = (bowlerId && String(r.bowler_id) === String(bowlerId)) || (bowlerTg && Number(r.btg) === Number(bowlerTg));
+    if (!mine) continue;
+    if (isWk(r)) n++; else break;
+  }
+  return n;
+}
+// the NEXT ball of this bowler is a hat-trick ball when his streak is 2, 5, 8...
+async function isHatTrickBall(inn, bowlerTg) {
   let tg = bowlerTg ? Number(bowlerTg) : 0;
   if (!tg && inn.current_bowler_id) {
     const r = await q(`SELECT telegram_id FROM match_players WHERE id=$1`, [inn.current_bowler_id]);
     tg = r.rows[0] ? Number(r.rows[0].telegram_id) : 0;
   }
-  const wk = (r) => r.is_wicket === true || r.is_wicket === 1 || r.is_wicket === 't' || r.is_wicket === 'true';
-  return rows.every((r) => wk(r) && (Number(r.bowler_id) === Number(inn.current_bowler_id) || (tg && Number(r.btg) === tg)));
+  const n = await bowlerWktStreak(inn, inn.current_bowler_id, tg);
+  return n >= 2 && n % 3 === 2;
 }
 
 // Spam-free: the bowler may not send the same number three times in a row
@@ -5207,6 +5249,7 @@ bot.command('restore', async (ctx) => {
 
 bot.command('endmatch', async (ctx) => {
   if (!isGroupOrDm(ctx)) return;
+  try { for (const [k, S] of tmSess) if (S.chatId === ctx.chat.id && !S.made && (isAdmin(ctx.from.id) || Number(S.t.host_id) === ctx.from.id || S.starter === ctx.from.id)) { tmSess.delete(k); await ctx.reply('The tournament match setup was cancelled.'); } } catch (_) {}
   const m = await getActiveMatch(ctx.chat.id);
   if (!m) return ctx.reply(`${pe('no','❌')} No active match`);
   const isHost = Number(m.host_telegram_id) === ctx.from.id;
@@ -6239,18 +6282,47 @@ async function impactLists(m, f, L) {
   const bench = pool.filter((p) => !on.has(Number(p.telegram_id)));
   return { playing, bench, pool };
 }
+// who may go OUT: the fielding team can swap anybody (batted or not, bowled or not), except the current bowler and the captain;
+// the batting team can swap only batsmen who are not out and not at the crease
 async function impactOutCandidates(m, L, playing) {
   const inn = await getInnings(m.id);
   const out = [];
   for (const p of playing) {
     if (p.is_captain) continue;
-    if (inn && (inn.striker_player_id === p.id || inn.non_striker_player_id === p.id || inn.current_bowler_id === p.id)) continue;
-    const used = (await q(
-      `SELECT 1 FROM batting_stats bs JOIN innings i ON i.id=bs.innings_id WHERE i.match_id=$1 AND bs.player_id=$2
-       UNION ALL SELECT 1 FROM bowling_stats bw JOIN innings i ON i.id=bw.innings_id WHERE i.match_id=$1 AND bw.player_id=$2 LIMIT 1`, [m.id, p.id])).rows.length;
-    if (!used) out.push(p);
+    if (inn && inn.bowling_team === L) {
+      if (String(inn.current_bowler_id) === String(p.id)) continue;
+      out.push(p);
+    } else if (inn && inn.batting_team === L) {
+      if (String(inn.striker_player_id) === String(p.id) || String(inn.non_striker_player_id) === String(p.id)) continue;
+      const dismissed = (await q(`SELECT 1 FROM batting_stats WHERE innings_id=$1 AND player_id=$2 AND is_out=TRUE LIMIT 1`, [inn.id, p.id])).rows.length;
+      if (!dismissed) out.push(p);
+    } else out.push(p);
   }
   return out;
+}
+// the new player takes the seat. If the player going out already batted or bowled, his figures stay with him:
+// a copy of his row (team label X, hidden from both teams) keeps his name and takes over his batting / bowling records
+async function impactSwapRow(matchId, outP, inP) {
+  try {
+    const used = (await q(
+      `SELECT 1 FROM batting_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM bowling_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM deliveries WHERE bowler_id=$1 OR batsman_id=$1 LIMIT 1`, [outP.id])).rows.length;
+    if (used) {
+      const cols = (await q(`SELECT column_name FROM information_schema.columns WHERE table_name='match_players' AND table_schema=current_schema() AND column_name <> 'id'`)).rows.map((r) => `"${r.column_name}"`);
+      const sel = cols.map((c) => (c === '"team_label"' ? `'X'` : c)).join(', ');
+      const g = await q(`INSERT INTO match_players (${cols.join(', ')}) SELECT ${sel} FROM match_players WHERE id=$1 RETURNING id`, [outP.id]);
+      const gid = g.rows[0] && g.rows[0].id;
+      if (gid) {
+        const fks = (await q(
+          `SELECT c.conrelid::regclass::text AS tbl, a.attname AS col FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum = ANY(c.conkey)
+            WHERE c.contype='f' AND c.confrelid='match_players'::regclass`)).rows;
+        for (const r of fks) {
+          if (/^"?(innings|match_players|pending_balls)"?$/.test(r.tbl)) continue;
+          await q(`UPDATE ${r.tbl} SET "${r.col}"=$2 WHERE "${r.col}"=$1`, [outP.id, gid]).catch((e) => console.error('impact repoint', r.tbl, e.message));
+        }
+      }
+    }
+  } catch (e) { console.error('impact ghost:', e.message); }
+  await q(`UPDATE match_players SET telegram_id=$2, username=$3, first_name=$4, last_name=NULL WHERE id=$1`, [outP.id, inP.telegram_id, inP.username || null, inP.name || null]);
 }
 async function impactPanel(ctx, m, f, L) {
   await impactInit();
@@ -6313,11 +6385,11 @@ bot.action(/^imi:(A|B):(-?\d+):(\d+)$/, async (ctx) => {
     const inP = bench.find((p) => Number(p.telegram_id) === Number(inS));
     if (!inP) return ctx.answerCbQuery('That player is no longer on the bench.', { show_alert: true });
     const outs = await impactOutCandidates(g.m, L, playing);
-    if (!outs.length) return ctx.answerCbQuery('Nobody can go out: everyone has batted, bowled or is at the crease.', { show_alert: true });
+    if (!outs.length) return ctx.answerCbQuery('Nobody can go out right now. While batting, only batsmen who are not out and not at the crease can go out.', { show_alert: true });
     await ctx.answerCbQuery().catch(() => {});
     const rows = outs.map((p) => [tbtn(shortName(p, 28), `imo:${L}:${inS}:${p.telegram_id}:${ctx.from.id}`, 'danger')]);
     rows.push([tbtn('Back', `imt:${L}:${ctx.from.id}`, 'primary'), tbtn('Close', `imx:${ctx.from.id}`, 'danger')]);
-    return ctx.editMessageText(`⚡ <b>IMPACT PLAYER</b>\nIN: <b>${escapeHtml(tName(inP))}</b>\nStep 2: choose the playing player going <b>OUT</b>.\n<i>Only players who have not batted or bowled yet, and are not at the crease, can go out.</i>`, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }).catch(() => {});
+    return ctx.editMessageText(`⚡ <b>IMPACT PLAYER</b>\nIN: <b>${escapeHtml(tName(inP))}</b>\nStep 2: choose the playing player going <b>OUT</b>.\n<i>While bowling, any player can go out (except the current bowler). While batting, only batsmen who are not out and not at the crease can go out.</i>`, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }).catch(() => {});
   } catch (e) { console.error('imi:', e.message); }
 });
 bot.action(/^imo:(A|B):(-?\d+):(-?\d+):(\d+)$/, async (ctx) => {
@@ -6347,7 +6419,7 @@ bot.action(/^imc:(A|B):(-?\d+):(-?\d+):(\d+)$/, async (ctx) => {
     const usedN = (await q(`SELECT COUNT(*)::int AS c FROM impact_used WHERE match_id=$1 AND team_label=$2`, [String(g.m.id), L])).rows[0].c;
     if (mx === 0 || usedN >= mx) return ctx.answerCbQuery(mx === 0 ? 'Impact Player is OFF.' : 'This team has used all its Impact Players.', { show_alert: true });
     await q(`INSERT INTO impact_used (match_id, team_label, in_tg, out_tg) VALUES ($1,$2,$3,$4)`, [String(g.m.id), L, inP.telegram_id, outP.telegram_id]);
-    await q(`UPDATE match_players SET telegram_id=$2, username=$3, first_name=$4, last_name=NULL WHERE id=$1`, [outP.id, inP.telegram_id, inP.username || null, inP.name || null]);
+    await impactSwapRow(g.m.id, outP, inP);
     logEv(g.m.id, 'impact', `IMPACT PLAYER (Team ${L}): ${tName(inP)} came IN, ${shortName(outP, 28)} went OUT.`);
     await ctx.answerCbQuery('Impact Player done').catch(() => {});
     const mt = await getTeam(g.m.id, L);
@@ -7015,6 +7087,19 @@ async function bowlTimeout({ m, inn, pend }) {
     { parse_mode: 'Markdown' }
   );
   if (!isSolo) await logEv(m.id, 'timeout', `TIMEOUT: ${evName(bowler)} (Team ${inn.bowling_team}) did not send a bowling number within ${TURN_SECONDS}s. Penalty -${TURN_PENALTY} runs. Warning ${warn}/${limit}.`);
+  if (!isSolo) {
+    // the penalty lowers the target: if the chasing side is already at or above it, the match is over
+    const mNow = (await getMatch(m.id)) || m;
+    const innNow2 = (await q(`SELECT * FROM innings WHERE id=$1`, [inn.id])).rows[0];
+    if (innNow2 && !innNow2.is_completed && mNow.target) {
+      const so2 = !!mNow.super_over && Number(innNow2.innings_number) >= 3;
+      const chase2 = so2 ? Number(innNow2.innings_number) % 2 === 0 : Number(innNow2.innings_number) === 2;
+      if (chase2 && Number(innNow2.total_runs) >= Number(mNow.target)) {
+        resetWarn(m.id, bowler.id, 'bowl');
+        return progressAfterBall(tg, mNow, innNow2, false);
+      }
+    }
+  }
   if (isSolo && warn >= limit) soloIdleReset(m.id);
   else if (isSolo && (await soloIdleHit(m, inn))) return;
 
@@ -8000,7 +8085,7 @@ async function progressAfterBall(telegram, m0, inn2, isWicket) {
     ? soloOut >= nBat
     : (so ? inn2.total_wickets >= wkCap : teamOut >= wkCap) || inn2.balls_bowled >= maxBalls;
   if (!isSolo && isChase && m.target && inn2.total_runs >= m.target) ended = true;
-  if (!isSolo && !isChase && declaredInn.has(String(inn2.id))) ended = true; // /declare
+  if (!isSolo && declaredInn.has(String(inn2.id))) ended = true; // /declare (any innings)
 
   let matchFinished = false;
   // scoreboard: team → at the end of every over; solo → when a new bowler comes
@@ -8871,13 +8956,8 @@ async function resolveBall(telegram, m, inn, pend, batNum, batMsgId) {
   }
 
   if (isWicket) {
-    const { rows: last3 } = await q(
-      `SELECT bowler_id, is_wicket FROM deliveries WHERE innings_id=$1 ORDER BY over_number DESC, ball_number DESC LIMIT 3`,
-      [inn.id]
-    );
-    const hat =
-      last3.length === 3 &&
-      last3.every((r) => r.bowler_id === bowlerId && (r.is_wicket === true || r.is_wicket === 1 || r.is_wicket === 't'));
+    const wkStreak = await bowlerWktStreak(inn, bowlerId, null);
+    const hat = wkStreak >= 3 && wkStreak % 3 === 0;
     if (hat) {
       gifKeys.push('hatrick');
       notes.push(
@@ -9723,11 +9803,8 @@ async function userCareer(tgId) {
     const wk = r.is_wicket === true || r.is_wicket === 1 || r.is_wicket === 't';
     if (myIds.has(r.bowler_id) && wk) {
       streak++;
-      if (streak === 3) {
-        hat++;
-        streak = 0;
-      }
-    } else streak = 0;
+      if (streak % 3 === 0) hat++;
+    } else if (myIds.has(r.bowler_id)) streak = 0; // only his own deliveries count
   }
   const { rows: hsr } = await q(
     `SELECT bs.runs, bs.balls_faced FROM batting_stats bs
@@ -11451,7 +11528,7 @@ async function sendOverEnd(telegram, m, inn, finalOver = false) {
 // Warnings at start, 60s, 30s, 10s. On time-up: -TURN_PENALTY runs (same as a batsman) and the next limit is 10s shorter (min 30s).
 const pickClocks = new Map();
 const pickMiss = new Map(); // matchId|kind -> time-ups so far
-const PICK_SECONDS = { bowl: 180, bat: 60 };
+const PICK_SECONDS = { bowl: 120, bat: 60 };
 const PICK_MAX_MISS = 4; // 1st time-up is only a warning, then 3 penalties
 async function armPickClock(matchId, kind) {
   const k = mkey(matchId);
@@ -14093,7 +14170,7 @@ async function miniMe(u) {
     const { rows } = await q(
       `SELECT m.id, (SELECT COALESCE(SUM(i.total_runs),0) FROM innings i WHERE i.match_id=m.id AND i.batting_team=mp.team_label) AS a,
               (SELECT COALESCE(SUM(i.total_runs),0) FROM innings i WHERE i.match_id=m.id AND i.batting_team<>mp.team_label) AS b
-         FROM match_players mp JOIN matches m ON m.id=mp.match_id WHERE mp.telegram_id=$1 AND m.status='completed' AND m.mode<>'solo' ORDER BY m.id DESC LIMIT 8`, [id]);
+         FROM match_players mp JOIN matches m ON m.id=mp.match_id WHERE mp.telegram_id=$1 AND m.status='completed' AND m.mode<>'solo' ORDER BY COALESCE(m.completed_at, m.created_at) DESC NULLS LAST LIMIT 8`, [id]);
     form = rows.map((r) => (Number(r.a) > Number(r.b) ? 'W' : Number(r.a) < Number(r.b) ? 'L' : 'D')).reverse();
   } catch (_) {}
   return {
@@ -14128,8 +14205,8 @@ async function miniLive() {
     `SELECT m.id, m.group_title, m.mode, m.status, m.total_overs, m.vs_bot,
             (SELECT COUNT(*) FROM match_players mp WHERE mp.match_id=m.id)::int AS players
        FROM matches m WHERE m.status NOT IN ('completed','cancelled') AND m.created_at > NOW() - INTERVAL '8 hours'
-        AND (m.status NOT IN ('waiting','captains','lobby','setup') OR m.created_at > NOW() - INTERVAL '2 hours') ORDER BY m.id DESC LIMIT 30`);
-  const rec = await q(`SELECT m.id, m.group_title, m.mode, m.status, m.total_overs, m.vs_bot, 0 AS players FROM matches m WHERE m.status='completed' ORDER BY m.id DESC LIMIT 100`);
+        AND (m.status NOT IN ('waiting','captains','lobby','setup') OR m.created_at > NOW() - INTERVAL '2 hours') ORDER BY m.created_at DESC LIMIT 30`);
+  const rec = await q(`SELECT m.id, m.group_title, m.mode, m.status, m.total_overs, m.vs_bot, 0 AS players FROM matches m WHERE m.status='completed' ORDER BY COALESCE(m.completed_at, m.created_at) DESC NULLS LAST LIMIT 100`);
   const all = [...rows, ...rec.rows];
   const ids = all.map((r) => r.id);
   const inn = ids.length ? (await q(`SELECT match_id, innings_number, batting_team, total_runs, total_wickets, balls_bowled FROM innings WHERE match_id = ANY($1) ORDER BY innings_number`, [ids])).rows : [];
@@ -14211,7 +14288,7 @@ async function adminApi(req, res) {
     if (/^\d{5,}$/.test(String(b.id || ''))) await kvSet('rig_id', String(b.id));
     return miniSend(res, 200, { ok: true });
   }
-  if (act === 'matches') return miniSend(res, 200, { list: (await q(`SELECT id, mode, status, group_chat_id, group_title FROM matches WHERE status IN ('waiting','captains','toss','innings1','innings2') ORDER BY id DESC LIMIT 30`)).rows });
+  if (act === 'matches') return miniSend(res, 200, { list: (await q(`SELECT id, mode, status, group_chat_id, group_title FROM matches WHERE status IN ('waiting','captains','toss','innings1','innings2') ORDER BY created_at DESC LIMIT 30`)).rows });
   if (act === 'endmatch') {
     const m = await getMatch(b.id);
     if (!m) return miniSend(res, 404, { error: 'match not found' });
@@ -14924,8 +15001,8 @@ bot.command(['endtour', 'canceltour'], async (ctx) => {
 bot.command(['teamlist', 'teams', 'tlist'], async (ctx) => {
   if (!isGroup(ctx)) return;
   try {
-    const t = await activeTour(ctx.chat.id);
-    if (!t) return ltPick(ctx, 't', 'TEAMS');
+    let t = await activeTour(ctx.chat.id);
+    if (!t) { const r = await tourOrMine(ctx, 't', 'TEAMS'); if (r === null) return; if (!r) return ltPick(ctx, 't', 'TEAMS'); t = r; }
     const full = await tourText(t);
     // Telegram limit is 4096 chars: split on team blocks so 18 full squads still send
     const parts = full.split('</blockquote>').map((x, i, arr) => (i < arr.length - 1 ? x + '</blockquote>' : x));
@@ -16893,8 +16970,8 @@ async function pointsTable(t) {
   return rankTable(t, [...tb.values()], fx);
 }
 bot.command(['points', 'ptable', 'standings'], async (ctx) => {
-  const t = (isGroup(ctx) ? await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0] : null);
-  if (!t) return ltPick(ctx, 'p', 'POINTS TABLE');
+  let t = (isGroup(ctx) ? await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0] : null);
+  if (!t) { const r = await tourOrMine(ctx, 'p', 'POINTS TABLE'); if (r === null) return; if (!r) return ltPick(ctx, 'p', 'POINTS TABLE'); t = r; }
   const arg = cmdArgs(ctx).toLowerCase().trim();
   let tb, label = '';
   if (/^(super12|s12)$/.test(arg)) { tb = await stageTable(t, 's12'); label = ' · Super 12'; }
@@ -16919,10 +16996,41 @@ async function tourStats(t) {
   bwl.forEach((r) => { get(r.id).wkts = Number(r.wkts); });
   return [...m.values()].map((x) => ({ ...x, mvp: x.runs + x.wkts * 25 }));
 }
-async function statsCmd(ctx, kind) {
-  if (!isGroup(ctx)) return;
-  const t = await activeTour(ctx.chat.id) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0];
-  if (!t) return ctx.reply('There is no tournament here.', trep(ctx));
+// tournaments this person is part of (player, captain, VC, host or manager)
+async function myTournaments(uid) {
+  const { rows } = await q(`SELECT * FROM tournaments WHERE status <> 'cancelled' ORDER BY id DESC LIMIT 60`);
+  const mine = [];
+  for (const x of rows) {
+    let ok = isTourMgr(x, uid);
+    if (!ok) { const pl = await tourPlayers(x.id); ok = pl.some((r) => Number(r.telegram_id) === Number(uid) || Number(r.vc_id) === Number(uid)); }
+    if (ok) mine.push(x);
+    if (mine.length >= 10) break;
+  }
+  return mine;
+}
+// works in any group: this group's tournament, else the tournament the person plays in. One match = direct, several = buttons.
+// returns a tournament, null (a picker was sent) or false (the person is in no tournament)
+async function tourOrMine(ctx, kind, title) {
+  if (isGroup(ctx)) {
+    const here = (await activeTour(ctx.chat.id)) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0];
+    if (here) return here;
+  }
+  const mine = await myTournaments(ctx.from.id);
+  if (!mine.length) return false;
+  if (mine.length === 1) return mine[0];
+  const data = (t) => (kind === 'p' ? `lt:${t.id}:p` : kind === 's' ? `sch:${t.id}:0` : kind === 't' ? `lt:${t.id}:t` : `tcm:${kind}:${t.id}`);
+  await ctx.reply(`🏆 <b>${title || 'TOURNAMENT'}</b>\nYou are in more than one tournament. Please choose one:`, { parse_mode: 'HTML', reply_markup: Markup.inlineKeyboard(mine.map((t) => [tbtn(t.name.slice(0, 40), data(t), 'primary')])).reply_markup, reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true });
+  return null;
+}
+const NOT_IN_TOUR = 'You are not part of any tournament yet. Please join a tournament first.';
+async function statsCmd(ctx, kind, tIn) {
+  let t = tIn;
+  if (!t) {
+    const r = await tourOrMine(ctx, kind, ({ orange: 'ORANGE CAP', purple: 'PURPLE CAP', mvp: 'MVP', hs: 'HIGHEST SCORE', bbf: 'BEST BOWLING', fours: 'MOST FOURS', sixes: 'MOST SIXES' })[kind]);
+    if (r === null) return;
+    if (r === false) return ctx.reply(NOT_IN_TOUR, trep(ctx));
+    t = r;
+  }
   const st = await tourStats(t);
   const extra = { hs: ['🎯 <b>HIGHEST SCORE</b>', 'hs', 'runs'], fours: ['4️⃣ <b>MOST FOURS</b>', 'fours', 'fours'], sixes: ['6️⃣ <b>MOST SIXES</b>', 'sixes', 'sixes'] };
   if (kind === 'bbf') {
@@ -16939,6 +17047,15 @@ async function statsCmd(ctx, kind) {
   top.forEach((x, i) => { s += `<blockquote>${i === 0 ? '👑' : i + 1 + '.'} <b>${escapeHtml(x.name)}</b> · ${x[meta[1]]} ${meta[2]}</blockquote>`; });
   return ctx.reply(s, trep(ctx));
 }
+bot.action(/^tcm:([a-z]+):(\d+)$/, async (ctx) => {
+  try {
+    await ctx.answerCbQuery().catch(() => {});
+    const t = await getTour(Number(ctx.match[2]));
+    if (!t) return;
+    await ctx.deleteMessage().catch(() => {});
+    return statsCmd(ctx, ctx.match[1], t);
+  } catch (e) { console.error('tcm:', e.message); }
+});
 bot.command(['orange', 'orangecap'], (ctx) => statsCmd(ctx, 'orange'));
 bot.command(['purple', 'purplecap'], (ctx) => statsCmd(ctx, 'purple'));
 bot.command('mvp', (ctx) => statsCmd(ctx, 'mvp'));
@@ -17782,6 +17899,51 @@ bot.command(['match', 'setmatch'], async (ctx) => {
     await pendingPrompt(ctx.telegram, ctx.chat.id, t);
   } catch (e) { console.error('match:', e.message); ctx.reply('Error: ' + e.message); }
 });
+// /venue: change the group where a match is played, the captains are told about the new group
+bot.command(['venue', 'changevenue', 'venuechange', 'setvenue'], async (ctx) => {
+  try {
+    await timeInit();
+    const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
+    let k = 0; const nameParts = [];
+    while (k < tok.length && !parseNos(tok[k])) nameParts.push(tok[k++]);
+    if (k >= tok.length) return ctx.reply('Usage: /venue <tournament> <match no> <group link>\nExample: /venue MPL 3 https://t.me/+xxxx\nOr send /venue MPL 3 inside the new group (no link needed).\nSeveral matches: /venue MPL 3,4 <group link>');
+    const nos = parseNos(tok[k]);
+    const rest = tok.slice(k + 1).join(' ');
+    const lk = LINK_RE.exec(rest);
+    const ts = await timeTour(ctx, nameParts.join(' '));
+    if (!ts.length) return ctx.reply('Only the tournament host or a manager can change the venue.');
+    const t = ts[0];
+    let link = lk ? lk[0] : null, chat = null;
+    if (link) chat = await resolveGcChat(link);
+    else if (isGroup(ctx)) {
+      chat = ctx.chat.id;
+      try { const c = await ctx.telegram.getChat(ctx.chat.id); link = c.username ? 'https://t.me/' + c.username : await ctx.telegram.exportChatInviteLink(ctx.chat.id); } catch (_) {}
+    }
+    if (!link && !chat) return ctx.reply('Please send the new group link, or run this command inside the new group.\nExample: /venue MPL 3 https://t.me/+xxxx');
+    const players = await tourPlayers(t.id);
+    const caps = players.filter((r) => r.role === 'captain');
+    const done = [], bad = [], clash = [];
+    for (const no of nos) {
+      const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status='pending'`, [t.id, no])).rows[0];
+      if (!f) { bad.push(no); continue; }
+      const cf = await gcConflict(f.id, f.start_at, chat || null, link);
+      if (cf) { clash.push(`#${no}: ${gapMsg(cf)}`); continue; }
+      await q(`UPDATE tour_fixtures SET gc_link=$2, gc_chat=$3 WHERE id=$1`, [f.id, link, chat]);
+      done.push(no);
+      const c1 = caps.find((c) => Number(c.telegram_id) === Number(f.t1)), c2 = caps.find((c) => Number(c.telegram_id) === Number(f.t2));
+      const note = `📍 <b>VENUE CHANGED</b> · ${escapeHtml(t.name)}\n#${f.no} <b>${escapeHtml(tm(c1))}</b> vs <b>${escapeHtml(tm(c2))}</b>${f.start_at ? `\n🕒 ${fmtIst(f.start_at)}` : ''}\nThe match will now be played in the new group. Please join it.`;
+      const kb = link ? { reply_markup: { inline_keyboard: [[{ text: 'Join Group', url: link }]] } } : {};
+      const targets = new Set();
+      for (const c of [c1, c2]) if (c) { targets.add(Number(c.telegram_id)); if (c.vc_id) targets.add(Number(c.vc_id)); }
+      for (const u of targets) await tSay(bot.telegram, u, note, kb);
+      for (const g of tourChats(t)) if (g < 0 && g !== Number(ctx.chat.id)) await tSay(bot.telegram, g, note, kb);
+    }
+    let out = done.length ? `✅ Venue changed for ${done.map((n) => '#' + n).join(', ')}. Captains were notified.` : 'No pending match was updated.';
+    if (bad.length) out += `\nNot found or already played: ${bad.map((n) => '#' + n).join(', ')}`;
+    if (clash.length) out += '\n\n' + clash.join('\n');
+    return ctx.reply(out);
+  } catch (e) { console.error('venue:', e.message); ctx.reply('Error: ' + e.message); }
+});
 // run inside the group where a match is played: /matchgc <tournament> <match no>
 bot.command(['matchgc', 'setgc'], async (ctx) => {
   if (!isGroup(ctx)) return ctx.reply('Send this inside the group where the match will be played.');
@@ -17936,6 +18098,7 @@ bot.command(['helphost', 'hosthelp', 'hosthelp2'], async (ctx) => {
 /match 12 7:30 pm &lt;group link&gt; · set time and group together
 /match 12,13 7:30 pm &lt;link&gt; · several matches at once
 /matchgc MPL 1 · run inside the group where the match is played
+/venue MPL 3 &lt;group link&gt; · change the group of a match (captains are told)
 /remind MPL 1 · send the reminder now
 /remindgc · use this group for reminders (a link also becomes the button)
 /mgc &lt;link&gt; · Join Group button for all matches
@@ -17968,15 +18131,14 @@ bot.command(['declare', 'decler', 'declair'], async (ctx) => {
   if (!isGroup(ctx)) return;
   try {
     const m = await getActiveMatch(ctx.chat.id);
-    if (!m || m.mode === 'solo' || m.status !== 'innings1') return ctx.reply('You can declare only during the first innings of a team match.');
+    if (!m || m.mode === 'solo' || !['innings1', 'innings2'].includes(m.status)) return ctx.reply('You can declare only during an innings of a team match.');
     if (m.super_over) return ctx.reply('Declare is not allowed in a Super Over.');
     const inn = await getInnings(m.id);
     if (!inn) return ctx.reply('The innings has not started.');
-    const t = await getTeam(m.id, inn.batting_team);
-    const isCap = t && isCapId(t, ctx.from.id);
-    if (!isCap) return ctx.reply('Only the captain of the batting team can declare.');
-    if (inn.ball_state !== 'idle') return ctx.reply('Wait for the current ball to finish, then send /declare again.');
-    return ctx.reply(`📢 <b>DECLARE INNINGS?</b>\nTeam ${inn.batting_team}: <b>${inn.total_runs}/${inn.total_wickets}</b> (${oversStr(inn.balls_bowled)} ov)\nThe innings will end now and the other team will start batting.`, {
+    const tb = await getTeam(m.id, inn.batting_team), tw = await getTeam(m.id, inn.bowling_team);
+    const isCap = (tb && isCapId(tb, ctx.from.id)) || (tw && isCapId(tw, ctx.from.id));
+    if (!isCap) return ctx.reply('Only a team captain (or VC) can declare.');
+    return ctx.reply(`📢 <b>DECLARE INNINGS?</b>\nTeam ${inn.batting_team}: <b>${inn.total_runs}/${inn.total_wickets}</b> (${oversStr(inn.balls_bowled)} ov)\n${Number(inn.innings_number) === 2 ? 'The chase will end now and the result will be decided.' : 'The innings will end now and the other team will start batting.'}`, {
       parse_mode: 'HTML', ...Markup.inlineKeyboard([[btn('Yes, declare', `dcl:${m.id}:${ctx.from.id}`, 'check', 'danger'), btn('Cancel', `dclx:${ctx.from.id}`, 'cross', 'primary')]]),
     });
   } catch (e) { console.error('declare:', e.message); ctx.reply('Error: ' + e.message); }
@@ -17990,9 +18152,13 @@ bot.action(/^dcl:([0-9a-fA-F-]+):(\d+)$/, async (ctx) => {
   try {
     if (ctx.from.id !== Number(ctx.match[2])) return ctx.answerCbQuery('Only the captain who sent /declare can confirm.', { show_alert: true });
     const m = await getMatch(ctx.match[1]);
-    if (!m || m.status !== 'innings1') return ctx.answerCbQuery('The innings is already over.', { show_alert: true });
+    if (!m || !['innings1', 'innings2'].includes(m.status)) return ctx.answerCbQuery('The innings is already over.', { show_alert: true });
     const inn = await getInnings(m.id);
-    if (!inn || inn.ball_state !== 'idle') return ctx.answerCbQuery('Wait for the current ball to finish.', { show_alert: true });
+    if (!inn || inn.is_completed) return ctx.answerCbQuery('The innings is already over.', { show_alert: true });
+    // a ball may be in progress: cancel it, the innings ends right now
+    clearTurnClock(m.id);
+    await q(`UPDATE pending_balls SET is_resolved=TRUE WHERE innings_id=$1 AND is_resolved=FALSE`, [inn.id]);
+    await q(`UPDATE innings SET ball_state='idle' WHERE id=$1`, [inn.id]);
     await ctx.answerCbQuery('Innings declared').catch(() => {});
     try { await ctx.deleteMessage(); } catch (_) {}
     declaredInn.add(String(inn.id));
