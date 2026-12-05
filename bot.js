@@ -17822,49 +17822,69 @@ bot.command(['managers', 'mgrlist'], async (ctx) => {
     return ctx.reply(`👥 <b>MANAGERS</b> · ${escapeHtml(t.name)}\n<blockquote>${ids.map((id, i) => { const r = rows.find((x) => Number(x.telegram_id) === id); return `${i + 1}. <a href="tg://user?id=${id}">${escapeHtml(r ? ([r.first_name, r.last_name].filter(Boolean).join(' ') || r.username || String(id)) : String(id))}</a>`; }).join('\n')}</blockquote>`, { parse_mode: 'HTML' });
   } catch (e) { console.error('managers:', e.message); }
 });
-// forfeit: the team gives up, every opponent gets a free win and the team is disqualified
-async function fcTeam(ctx, t) {
-  const arg = cmdArgs(ctx).trim();
-  if (arg) return findTeam(t, arg);
-  const rp = ctx.message.reply_to_message;
-  if (rp && rp.from) {
-    const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
-    return caps.find((c) => Number(c.telegram_id) === rp.from.id) || null;
-  }
-  return null;
-}
-bot.command(['forfeit', 'ff', 'disqualify', 'dq'], async (ctx) => {
-  try {
-    await timeInit();
-    const t = isGroup(ctx) ? await activeTour(ctx.chat.id) : null;
-    if (!t) return ctx.reply('There is no running tournament in this group.');
-    const players = await tourPlayers(t.id);
-    const me = players.find((r) => r.role === 'captain' && Number(r.telegram_id) === ctx.from.id);
-    const team = await fcTeam(ctx, t);
-    const mgr = await canManageTour(ctx, t);
-    if (!team) return ctx.reply(mgr ? 'Please send the team number or name, for example /forfeit 3, or reply to the captain.' : 'Only a captain or a host can forfeit. Use /forfeit.', trep(ctx));
-    if (!mgr && !(me && Number(me.telegram_id) === Number(team.telegram_id))) return ctx.reply('You can forfeit only your own team.');
-    const id = Number(team.telegram_id);
+// forfeit: the team gives up, every opponent gets a free win and the team is disqualified (host / managers only, works in any chat)
+async function fcDo(ctx, t, team, undo) {
+  const id = Number(team.telegram_id);
+  if (!undo) {
     await q(`UPDATE tournament_players SET disq=TRUE WHERE tid=$1 AND telegram_id=$2 AND role='captain'`, [t.id, id]);
     const r = await q(`UPDATE tour_fixtures SET status='done', winner=CASE WHEN t1=$2 THEN t2 ELSE t1 END, walkover=TRUE
-      WHERE tid=$1 AND status IN ('pending','postponed') AND (t1=$2 OR t2=$2) RETURNING no`, [t.id, id]);
+      WHERE tid=$1 AND status IN ('pending','postponed') AND (t1=$2 OR t2=$2) RETURNING no, t1, t2`, [t.id, id]);
     const nos = r.rows.map((x) => '#' + x.no).join(', ');
-    return ctx.reply(`🚫 <b>${escapeHtml(tm(team))}</b> has forfeited and is disqualified.\n${r.rows.length ? `🎁 Free win for every opponent in: ${nos}` : 'There were no pending matches.'}\n\n<i>The host can bring the team back with /undisqualify.</i>`, trep(ctx));
-  } catch (e) { console.error('forfeit:', e.message); return ctx.reply('Could not forfeit. Please try again.'); }
-});
-bot.command(['undisqualify', 'undq', 'reinstate'], async (ctx) => {
+    try {
+      const pl = await tourPlayers(t.id);
+      const ment = (cid) => { const c = pl.find((x) => Number(x.telegram_id) === Number(cid)); return c ? `<a href="tg://user?id=${c.telegram_id}">${escapeHtml(tm(c))}</a>` : ''; };
+      const lines = r.rows.map((x) => { const o = Number(x.t1) === id ? x.t2 : x.t1; return `#${x.no} · ${ment(o)} gets a free win`; });
+      const note = `🚫 <b>FORFEIT · ${escapeHtml(t.name)}</b>\n<a href="tg://user?id=${id}">${escapeHtml(tm(team))}</a> has withdrawn and is disqualified.\n${lines.length ? '\n🎁 ' + lines.join('\n🎁 ') : ''}`;
+      const chats = [...new Set([...tourChats(t), ...String(t.remind_chats || '').split(',').filter(Boolean).map(Number)])].filter((x) => x < 0);
+      for (const c of chats) if (!ctx.chat || Number(c) !== Number(ctx.chat.id)) await tSay(bot.telegram, c, note);
+      const dm = [id, ...r.rows.map((x) => (Number(x.t1) === id ? x.t2 : x.t1))];
+      for (const u of [...new Set(dm.map(Number))]) await tSay(bot.telegram, u, `🚫 <b>${escapeHtml(t.name)}</b>\n${Number(u) === id ? 'Your team has forfeited and is disqualified.' : `${escapeHtml(tm(team))} has forfeited. You get a free win in your match against them.`}`);
+      if (ctx.chat && ctx.chat.id < 0) await tSay(bot.telegram, ctx.chat.id, note);
+    } catch (e) { console.error('forfeit notify:', e.message); }
+    return ctx.reply(`🚫 <b>${escapeHtml(tm(team))}</b> has forfeited from <b>${escapeHtml(t.name)}</b> and is disqualified.\n${r.rows.length ? `🎁 Free win for every opponent in: ${nos}` : 'There were no pending matches.'}\n\n<i>The host can bring the team back with /undisqualify.</i>`, { parse_mode: 'HTML' });
+  }
+  await q(`UPDATE tournament_players SET disq=FALSE WHERE tid=$1 AND telegram_id=$2 AND role='captain'`, [t.id, id]);
+  const r = await q(`UPDATE tour_fixtures SET status='pending', winner=NULL, walkover=FALSE WHERE tid=$1 AND walkover=TRUE AND match_id IS NULL AND (t1=$2 OR t2=$2) RETURNING no`, [t.id, id]);
+  return ctx.reply(`✅ <b>${escapeHtml(tm(team))}</b> is back in <b>${escapeHtml(t.name)}</b>.${r.rows.length ? `\nMatches restored: ${r.rows.map((x) => '#' + x.no).join(', ')}` : ''}`, { parse_mode: 'HTML' });
+}
+async function fcRun(ctx, undo) {
   try {
     await timeInit();
-    const t = isGroup(ctx) ? await activeTour(ctx.chat.id) : null;
-    if (!t) return ctx.reply('There is no running tournament in this group.');
-    if (!(await canManageTour(ctx, t))) return ctx.reply('Only the host or a manager can reinstate a team.');
-    const team = await fcTeam(ctx, t);
-    if (!team) return ctx.reply('Please send the team number or name, for example /undisqualify 3, or reply to the captain.');
-    const id = Number(team.telegram_id);
-    await q(`UPDATE tournament_players SET disq=FALSE WHERE tid=$1 AND telegram_id=$2 AND role='captain'`, [t.id, id]);
-    const r = await q(`UPDATE tour_fixtures SET status='pending', winner=NULL, walkover=FALSE WHERE tid=$1 AND walkover=TRUE AND match_id IS NULL AND (t1=$2 OR t2=$2) RETURNING no`, [t.id, id]);
-    return ctx.reply(`✅ <b>${escapeHtml(tm(team))}</b> is back in the tournament.\n${r.rows.length ? `Matches restored: ${r.rows.map((x) => '#' + x.no).join(', ')}` : ''}`, trep(ctx));
-  } catch (e) { console.error('undq:', e.message); return ctx.reply('Could not reinstate. Please try again.'); }
+    const arg = cmdArgs(ctx).trim();
+    const { rows } = await q(`SELECT * FROM tournaments WHERE status NOT IN ('cancelled','done') ORDER BY id DESC`);
+    let mine = rows.filter((t) => isTourMgr(t, ctx.from.id));
+    if (!mine.length) return ctx.reply('Only the tournament host or a manager can use this command. You do not manage any running tournament.');
+    const here = isGroup(ctx) ? mine.filter((t) => [Number(t.group_chat_id), Number(t.auction_chat_id)].includes(Number(ctx.chat.id))) : [];
+    const rp = ctx.message.reply_to_message;
+    const found = [];
+    for (const t of (here.length && (!arg || rp) ? here : mine)) {
+      const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
+      let team = null;
+      if (arg) team = (await findTeam(t, arg)) || (slugOf(arg) ? caps.find((c) => slugOf(c.team_name || '').includes(slugOf(arg))) || null : null);
+      else if (rp && rp.from) team = caps.find((c) => Number(c.telegram_id) === rp.from.id) || null;
+      if (team && !!team.disq === !!undo) found.push({ t, team });
+    }
+    if (!arg && !(rp && rp.from)) return ctx.reply(`Please send the team name or number, for example /${undo ? 'undisqualify' : 'forfeit'} 3, or reply to the captain.`);
+    if (!found.length) return ctx.reply(undo ? 'No disqualified team found with that name in your tournaments.' : 'No active team found with that name in your tournaments. Please check the name or number.');
+    const inHere = found.filter((x) => here.some((h) => h.id === x.t.id));
+    const pick = inHere.length === 1 ? inHere : found;
+    if (pick.length === 1) return fcDo(ctx, pick[0].t, pick[0].team, undo);
+    const kb = pick.map((x) => [tbtn(`${x.t.name} · ${tm(x.team)}`.slice(0, 60), `fcx:${undo ? 'u' : 'f'}:${x.t.id}:${x.team.telegram_id}`, undo ? 'success' : 'danger')]);
+    return ctx.reply(`This team is in more than one of your tournaments. Please select the tournament to ${undo ? 'reinstate' : 'forfeit'} it in:`, Markup.inlineKeyboard(kb));
+  } catch (e) { console.error('forfeit:', e.message); return ctx.reply('Could not complete this. Please try again.'); }
+}
+bot.command(['forfeit', 'ff', 'disqualify', 'dq'], (ctx) => fcRun(ctx, false));
+bot.command(['undisqualify', 'undq', 'reinstate'], (ctx) => fcRun(ctx, true));
+bot.action(/^fcx:([fu]):(\d+):(-?\d+)$/, async (ctx) => {
+  try {
+    const t = await getTour(Number(ctx.match[2]));
+    if (!t || !isTourMgr(t, ctx.from.id)) return ctx.answerCbQuery('Only the host or a manager can do this.', { show_alert: true }).catch(() => {});
+    const team = (await tourPlayers(t.id)).find((r) => r.role === 'captain' && Number(r.telegram_id) === Number(ctx.match[3]));
+    if (!team) return ctx.answerCbQuery('Team not found.', { show_alert: true }).catch(() => {});
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.deleteMessage().catch(() => {});
+    return fcDo(ctx, t, team, ctx.match[1] === 'u');
+  } catch (e) { console.error('fcx:', e.message); }
 });
 bot.command(['helphost', 'hosthelp', 'hosthelp2'], async (ctx) => {
   const txt = `🎛 <b>HOST GUIDE</b>
@@ -17890,7 +17910,7 @@ bot.command(['helphost', 'hosthelp', 'hosthelp2'], async (ctx) => {
 /postpone · /pdate · /win · move or settle matches
 /cap · /vc · /sq · /sqrem · /removeteam · teams and squads
 /tmatch · start a match from the menu
-/forfeit 3 · team gives up: free win for all opponents + disqualified (a captain can use it for own team)
+/forfeit 3 · team gives up: free win for all opponents + disqualified (host / managers only, works in any chat)
 /undisqualify 3 · bring the team back and restore its matches
 /dummy · /dummyend · practice tournament</blockquote>
 
