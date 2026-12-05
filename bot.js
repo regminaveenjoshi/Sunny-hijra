@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r203-2026-12-05-group-gap-forfeit'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r204-2026-12-05-time-only-mass-boards'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -17534,8 +17534,23 @@ async function remindTick() {
       const t = await getTour(f.tid);
       if (!t || t.status !== 'ready') continue;
       await sendReminder(t, f, due[due.length - 1][0], false);
+      if (due.some(([m]) => m === 60)) managerPreMatch(t, f).catch((e) => console.error('mgrPre:', e.message));
     }
   } catch (e) { console.error('remindTick:', e.message); }
+}
+// 1 hour before a match: host and managers get the match time and both squads in DM
+async function managerPreMatch(t, f) {
+  const rows = await tourPlayers(t.id);
+  const caps = rows.filter((r) => r.role === 'captain');
+  const c1 = caps.find((c) => Number(c.telegram_id) === Number(f.t1)), c2 = caps.find((c) => Number(c.telegram_id) === Number(f.t2));
+  if (!c1 || !c2) return;
+  const head = `⏰ <b>MATCH IN 1 HOUR</b> · ${escapeHtml(t.name)}\n#${f.no} <b>${escapeHtml(tm(c1))}</b> vs <b>${escapeHtml(tm(c2))}</b>\n🕒 ${fmtIst(f.start_at)}${f.gc_link ? `\n🔗 ${escapeHtml(f.gc_link)}` : '\n🔗 group link not set'}`;
+  const mgrs = [...new Set([Number(t.host_id), ...tourMgrIds(t)].filter((x) => x > 0))];
+  for (const m of mgrs) {
+    await bot.telegram.sendMessage(m, head, { parse_mode: 'HTML', disable_web_page_preview: true }).catch(() => {});
+    await sqpSend(bot.telegram, m, rows, c1);
+    await sqpSend(bot.telegram, m, rows, c2);
+  }
 }
 // 6 PM IST every day: tell each host which matches are planned for tomorrow and still have no time
 async function hostDigestTick() {
@@ -17592,7 +17607,7 @@ bot.command(['matchtime', 'settime', 'changetime', 'mtime', 'edittime'], async (
       await q(`UPDATE tour_fixtures SET start_at=NULL, rem_sent=0 WHERE id=$1`, [f.id]);
       return ctx.reply(`Match #${no} time cleared. Reminders are off for it.`);
     }
-    const when = parseMatchTime(rest);
+    const when = whenFor(rest, f);
     if (!when) return ctx.reply('I could not read that time.\nExamples: 7:30 pm · 19:30 · tomorrow 9pm · 05 Dec 8:15 pm');
     const cf = await gcConflict(f.id, when, f.gc_chat, f.gc_link);
     if (cf) return ctx.reply(gapMsg(cf));
@@ -17712,38 +17727,58 @@ async function pendingPrompt(tg, chatId, t) {
   const lines = fx.map((f) => `#${f.no} ${escapeHtml(capName(caps, f.t1))} vs ${escapeHtml(capName(caps, f.t2))} · time ${f.start_at ? 'set' : 'pending'} · group ${f.gc_link ? 'set' : 'pending'}`);
   await tg.sendMessage(chatId, `⏰ <b>TIME &amp; GROUP LINK PENDING</b> · ${escapeHtml(t.name)}\n<blockquote>${lines.join('\n')}</blockquote>Send the time and group link for each match:\n<code>/match 12 7:30 pm https://t.me/+xxxx</code>\nSeveral matches with the same time and group: <code>/match 12,13 7:30 pm https://t.me/+xxxx</code>`, { parse_mode: 'HTML', disable_web_page_preview: true }).catch(() => {});
 }
+// the date is already on the fixture (/pdate): a time alone is enough, the fixture date is used
+const hasDateTxt = (x) => /\b(today|tonight|tomorrow|tmrw|tmr|kal)\b|\d{1,2}\s*[\/\-]\s*\d{1,2}|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(x);
+function whenFor(txt, f) {
+  if (f && f.pdate && !hasDateTxt(txt)) {
+    const ms = parseFixDate(f.pdate);
+    if (ms !== null) { const d = new Date(ms); const w = parseMatchTime(`${d.getUTCDate()} ${MON[d.getUTCMonth()]} ${txt}`); if (w) return w; }
+  }
+  return parseMatchTime(txt);
+}
+const MATCH_USAGE = 'Usage: /match &lt;match no&gt; &lt;time&gt; &lt;group link&gt;\nExample: /match 12 7:30 pm https://t.me/+xxxx\nSeveral matches, same time: /match 12,13 7:30 pm\nMany matches at once (one per line):\n<code>/match MPL\n1 7:30 pm https://t.me/+aaaa\n2 9 pm https://t.me/+bbbb\n3 7:30 pm</code>\nAll matches without a time: /match all 7:30 pm\nThe date is taken from the match date, so only the time is needed.';
 bot.command(['match', 'setmatch'], async (ctx) => {
   try {
     await timeInit();
-    const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
+    const lines = String(cmdArgs(ctx)).split(/\n/).map((x) => x.trim()).filter(Boolean);
+    if (!lines.length) return ctx.reply(MATCH_USAGE, { parse_mode: 'HTML' });
+    const tok0 = lines[0].split(/\s+/);
     let k = 0; const nameParts = [];
-    while (k < tok.length && !parseNos(tok[k])) nameParts.push(tok[k++]);
-    if (k >= tok.length) return ctx.reply('Usage: /match &lt;match no&gt; &lt;time&gt; &lt;group link&gt;\nExample: /match 12 7:30 pm https://t.me/+xxxx\nSeveral: /match 12,13 7:30 pm https://t.me/+xxxx', { parse_mode: 'HTML' });
-    const nos = parseNos(tok[k]);
-    const rest = tok.slice(k + 1).join(' ');
-    const lk = LINK_RE.exec(rest);
-    const timeTxt = rest.replace(LINK_RE, ' ').trim();
-    if (!lk && !timeTxt) return ctx.reply('Send a time, a group link, or both.\nExample: /match 12 7:30 pm https://t.me/+xxxx');
+    while (k < tok0.length && !parseNos(tok0[k]) && !/^all$/i.test(tok0[k])) nameParts.push(tok0[k++]);
+    if (k >= tok0.length && lines.length > 1) { lines.shift(); } else if (k >= tok0.length) return ctx.reply(MATCH_USAGE, { parse_mode: 'HTML' });
+    else lines[0] = tok0.slice(k).join(' ');
     const ts = await timeTour(ctx, nameParts.join(' '));
     if (!ts.length) return ctx.reply('Only the tournament host or a manager can set match times.');
     const t = ts[0];
-    let when = null;
-    if (timeTxt) { when = parseMatchTime(timeTxt); if (!when) return ctx.reply('I could not read that time.\nExamples: 7:30 pm · 19:30 · tomorrow 9pm · 05 Dec 8:15 pm'); }
-    const chat = lk ? await resolveGcChat(lk[0]) : null;
-    const done = [], missing = [], clash = [];
-    for (const no of nos) {
-      const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status='pending'`, [t.id, no])).rows[0];
-      if (!f) { missing.push(no); continue; }
-      const cf = await gcConflict(f.id, when || f.start_at, chat || f.gc_chat, lk ? lk[0] : f.gc_link);
-      if (cf) { clash.push(`#${no}: ${gapMsg(cf)}`); continue; }
-      if (when) await q(`UPDATE tour_fixtures SET start_at=$2, rem_sent=0 WHERE id=$1`, [f.id, when]);
-      if (lk) await q(`UPDATE tour_fixtures SET gc_link=$2, gc_chat=COALESCE($3, gc_chat) WHERE id=$1`, [f.id, lk[0], chat]);
-      done.push(no);
+    const done = [], missing = [], clash = [], bad = [];
+    for (const line of lines) {
+      const tok = line.split(/\s+/);
+      const isAll = /^all$/i.test(tok[0]);
+      let nos = isAll ? null : parseNos(tok[0]);
+      if (!isAll && !nos) { bad.push(line); continue; }
+      const rest = tok.slice(1).join(' ');
+      const lk = LINK_RE.exec(rest);
+      const timeTxt = rest.replace(LINK_RE, ' ').trim();
+      if (!lk && !timeTxt) { bad.push(line); continue; }
+      if (isAll) nos = (await q(`SELECT no FROM tour_fixtures WHERE tid=$1 AND status='pending' AND start_at IS NULL ORDER BY no`, [t.id])).rows.map((r) => Number(r.no));
+      const chat = lk ? await resolveGcChat(lk[0]) : null;
+      for (const no of nos) {
+        const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status='pending'`, [t.id, no])).rows[0];
+        if (!f) { missing.push(no); continue; }
+        let when = null;
+        if (timeTxt) { when = whenFor(timeTxt, f); if (!when) { bad.push(`#${no}: ${timeTxt}`); continue; } }
+        const cf = await gcConflict(f.id, when || f.start_at, chat || f.gc_chat, lk ? lk[0] : f.gc_link);
+        if (cf) { clash.push(`#${no}: ${gapMsg(cf)}`); continue; }
+        if (when) await q(`UPDATE tour_fixtures SET start_at=$2, rem_sent=0 WHERE id=$1`, [f.id, when]);
+        if (lk) await q(`UPDATE tour_fixtures SET gc_link=$2, gc_chat=COALESCE($3, gc_chat) WHERE id=$1`, [f.id, lk[0], chat]);
+        done.push(`#${no}${when ? ' · ' + fmtIst(when) : ''}${lk ? ' · group saved' : ''}`);
+      }
     }
-    let out = done.length ? `✅ Updated match${done.length > 1 ? 'es' : ''} ${done.map((n) => '#' + n).join(', ')}${when ? ' · ' + fmtIst(when) : ''}${lk ? ' · group saved' : ''}` : 'No pending match was updated.';
-    if (missing.length) out += `\nNot found or already played: ${missing.map((n) => '#' + n).join(', ')}`;
-    if (clash.length) out += '\n\n' + clash.join('\n');
-    await ctx.reply(out);
+    let out = done.length ? `✅ Updated ${done.length} match${done.length > 1 ? 'es' : ''}\n<blockquote>${done.join('\n')}</blockquote>` : 'No pending match was updated.';
+    if (missing.length) out += `\nNot found or already played: ${[...new Set(missing)].map((n) => '#' + n).join(', ')}`;
+    if (bad.length) out += `\nI could not read: ${bad.map((x) => escapeHtml(x)).join(' | ')}\nExamples: 7:30 pm · 19:30 · tomorrow 9pm`;
+    if (clash.length) out += '\n\n' + clash.map(escapeHtml).join('\n');
+    await ctx.reply(out, { parse_mode: 'HTML', disable_web_page_preview: true });
     await pendingPrompt(ctx.telegram, ctx.chat.id, t);
   } catch (e) { console.error('match:', e.message); ctx.reply('Error: ' + e.message); }
 });
@@ -18190,18 +18225,39 @@ async function sendTourBoards(telegram, chatIds, t) {
     await telegram.sendMediaGroup(c, media.map((x) => ({ ...x, media: { source: x.media.source } }))).catch((e) => console.error('boards send:', e.message));
   }
 }
+async function boardsSendTo(ctx, t) {
+  const d = await tourBoardData(t);
+  if (!d.done) return ctx.reply(`No match of ${t.name} has finished yet, so there are no leaders to show.`);
+  await ctx.reply('Preparing the leaderboards...');
+  await sendTourBoards(ctx.telegram, [ctx.chat.id], t);
+}
 bot.command(['boards', 'leaders', 'leaderboard', 'lb'], async (ctx) => {
-  if (!isGroup(ctx)) return;
   try {
-    const t = (await activeTour(ctx.chat.id)) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0];
-    if (!t) return ctx.reply('There is no tournament in this group.');
-    const d = await tourBoardData(t);
-    if (!d.done) return ctx.reply('No tournament match has finished yet, so there are no leaders to show.');
-    await ctx.reply('Preparing the leaderboards...');
-    await sendTourBoards(ctx.telegram, [ctx.chat.id], t);
+    const t = isGroup(ctx) ? ((await activeTour(ctx.chat.id)) || (await q(`SELECT * FROM tournaments WHERE (group_chat_id=$1 OR auction_chat_id=$1) AND status='done' ORDER BY id DESC LIMIT 1`, [ctx.chat.id])).rows[0]) : null;
+    if (t) return boardsSendTo(ctx, t);
+    // no tournament in this chat: show the tournaments this person is part of
+    const uid = ctx.from.id;
+    const { rows } = await q(`SELECT * FROM tournaments WHERE status <> 'cancelled' ORDER BY id DESC LIMIT 60`);
+    const mine = [];
+    for (const x of rows) {
+      let ok = isTourMgr(x, uid);
+      if (!ok) { const pl = await tourPlayers(x.id); ok = pl.some((r) => Number(r.telegram_id) === Number(uid) || Number(r.vc_id) === Number(uid)); }
+      if (ok) mine.push(x);
+      if (mine.length >= 10) break;
+    }
+    if (!mine.length) return ctx.reply('You are not part of any tournament yet. Please join a tournament first, then use /boards.');
+    if (mine.length === 1) return boardsSendTo(ctx, mine[0]);
+    return ctx.reply('Please select a tournament to see its leaderboards:', Markup.inlineKeyboard(mine.map((x) => [tbtn(x.name.slice(0, 60), `brd:${x.id}`, 'primary')])));
   } catch (e) { console.error('boards:', e.message); ctx.reply('Could not create the leaderboards: ' + e.message); }
 });
-
+bot.action(/^brd:(\d+)$/, async (ctx) => {
+  try {
+    const t = await getTour(Number(ctx.match[1]));
+    if (!t) return ctx.answerCbQuery('Tournament not found.', { show_alert: true }).catch(() => {});
+    await ctx.answerCbQuery().catch(() => {});
+    return boardsSendTo(ctx, t);
+  } catch (e) { console.error('brd:', e.message); }
+});
 
 async function sendAchievementCard(telegram, chatId, p, kind) {
   try {
@@ -18659,12 +18715,7 @@ bot.command(['sq', 'squadadd', 'addsq'], async (ctx, next) => {
       return ctx.reply(squadBlock(mine[0].t, mine[0].c, mine[0].pl), { parse_mode: 'HTML', disable_web_page_preview: true, reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true, ...(rest.length ? otherTeamsKb(rest) : {}) });
     }
     const base = { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true };
-    const note = 'You are not in any tournament yet. Practice well to get selected in a tournament, and play in Monster HC.\n\n';
-    const here = isGroup(ctx) ? await activeTour(ctx.chat.id) : null;
-    if (here) return ctx.reply(`${note}🏆 <b>${escapeHtml(here.name)}</b>\nYou can still view any team:`, { ...base, reply_markup: (await sqTeamKb(here)).reply_markup });
-    const kb = await sqTournamentKb();
-    if (!kb) return ctx.reply(note + 'No tournament is running right now.', trep(ctx));
-    return ctx.reply(`${note}🏆 <b>SQUADS</b>\nChoose a tournament:`, { ...base, reply_markup: kb.reply_markup });
+    return ctx.reply('You are not in any tournament yet. Practice well to get selected in a tournament, and play in Monster HC.', base);
   } catch (e) { console.error('sq pick:', e.message); return next(); }
 });
 bot.action(/^sql:0$/, async (ctx) => {
