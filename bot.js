@@ -32,7 +32,7 @@ if (!BOT_TOKEN || !DATABASE_URL) {
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: DATABASE_URL.includes('supabase') ? { rejectUnauthorized: false } : undefined,
-  max: 10,
+  max: 16,
   idleTimeoutMillis: 5 * 60 * 1000, // default is 10s -> every quiet moment closed the connection and the next move paid a new SSL handshake
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000,
@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r209-2026-12-05-any-gc-menus'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r211-2026-12-06-mass-date-dqfix'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -114,6 +114,17 @@ const fixUtf = (v) => (typeof v === 'string' ? v.replace(LONE_SURR, '') : v);
     return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`Telegram ${method} timed out`)), ms).unref())]);
   };
 }
+// Telegraf handles updates one after another: a slow handler (GIF, image, database) used to hold up every other match.
+// Now every chat has its own queue: updates of one chat stay in order, different chats (and DMs) run in parallel.
+const updQueues = new Map();
+bot.use((ctx, next) => {
+  const key = (ctx.chat && ctx.chat.id) || (ctx.from && ctx.from.id) || 0;
+  const prev = updQueues.get(key) || Promise.resolve();
+  const run = prev.then(() => next()).catch((e) => console.error('handler error:', e && e.message));
+  updQueues.set(key, run);
+  run.then(() => { if (updQueues.get(key) === run) updQueues.delete(key); });
+  return Promise.resolve();
+});
 // typo auto-correct disabled (typoMw kept for reference)
 bot.use((ctx, next) => impactReplyMw(ctx, next));
 bot.use((ctx, next) => gcReplyMw(ctx, next));
@@ -15811,24 +15822,68 @@ function roundRobinRounds(ids) {
   }
   return rounds;
 }
-bot.command(['fixdate', 'setdate', 'matchdate'], async (ctx) => {
-  if (!isGroup(ctx)) return;
-  const t = await activeTour(ctx.chat.id);
-  if (!t || t.status !== 'ready') return ctx.reply('There is no running tournament here.', trep(ctx));
-  if (!(await canManageTour(ctx, t))) return ctx.reply('Only the host or a group admin can set dates.', trep(ctx));
-  const m = cmdArgs(ctx).match(/^#?(\d+)\s+(.+)$/);
-  if (!m) return ctx.reply('Usage: /fixdate &lt;match no&gt; &lt;date&gt;\nExample: /fixdate 5 12 Dec  (use "clear" instead of a date to remove it)', trep(ctx));
-  if (/^(clear|none|off|tbd)$/i.test(m[2].trim())) { await q(`UPDATE tour_fixtures SET pdate=NULL WHERE tid=$1 AND no=$2`, [t.id, +m[1]]); return ctx.reply(`Match #${m[1]}: date removed.`, trep(ctx)); }
-  const d = parseFixDate(m[2]);
-  if (d === null) return ctx.reply('I could not read that date. Try: 5 Dec, 12/12 or 2026-12-12', trep(ctx));
-  const r = await q(`UPDATE tour_fixtures SET pdate=$3 WHERE tid=$1 AND no=$2`, [t.id, +m[1], fmtFixDate(d)]);
-  return ctx.reply(r.rowCount ? `Match #${m[1]} is on <b>${fmtFixDate(d)}</b>.` : 'No such match. See /schedule', trep(ctx));
+// /fixdate (also /pdate, /reschedule, /setdate): change the date of one or many matches. A match that already has a time keeps its time on the new date.
+bot.command(['fixdate', 'setdate', 'matchdate', 'pdate', 'reschedule', 'date'], async (ctx) => {
+  try {
+    await timeInit();
+    const lines = String(cmdArgs(ctx)).split(/\n/).map((x) => x.trim()).filter(Boolean);
+    const usage = 'Usage: /fixdate <match no> <date>\nExample: /fixdate 5 12 Dec\nSeveral matches, same date: /fixdate 4,5,6 12 Dec\nMany at once (one per line):\n/fixdate MPL 4 12 Dec\n5 13 Dec\n6 13 Dec\nUse "clear" instead of a date to remove it.';
+    if (!lines.length) return ctx.reply(usage);
+    const tok0 = lines[0].split(/\s+/);
+    let k = 0; const nameParts = [];
+    while (k < tok0.length && !parseNos(tok0[k])) nameParts.push(tok0[k++]);
+    if (k >= tok0.length && lines.length > 1) lines.shift(); else if (k >= tok0.length) return ctx.reply(usage);
+    else lines[0] = tok0.slice(k).join(' ');
+    const ts = await timeTour(ctx, nameParts.join(' '));
+    if (!ts.length) return ctx.reply('Only the tournament host or a manager can change match dates.');
+    const t = ts[0];
+    const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
+    const done = [], missing = [], bad = [], clash = [];
+    for (const line of lines) {
+      const tk = line.split(/\s+/);
+      const nos = parseNos(tk[0]);
+      const txt = tk.slice(1).join(' ').replace(/(^|\s)[\/|,\-]+(?=\s|$)/g, ' ').trim();
+      if (!nos || !txt) { bad.push(line); continue; }
+      const clear = /^(clear|none|off|tbd)$/i.test(txt);
+      const dms = clear ? null : parseFixDate(txt);
+      for (const no of nos) {
+        const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status IN ('pending','postponed')`, [t.id, no])).rows[0];
+        if (!f) { missing.push(no); continue; }
+        if (clear) { await q(`UPDATE tour_fixtures SET pdate=NULL WHERE id=$1`, [f.id]); done.push(`#${no} · date removed`); continue; }
+        const label = dms !== null ? fmtFixDate(dms) : txt.slice(0, 40);
+        let at = null;
+        if (dms !== null && f.start_at) {
+          const ist = new Date(new Date(f.start_at).getTime() + IST_MS), nd = new Date(dms);
+          at = new Date(Date.UTC(nd.getUTCFullYear(), nd.getUTCMonth(), nd.getUTCDate(), ist.getUTCHours(), ist.getUTCMinutes()) - IST_MS);
+          const cf = await gcConflict(f.id, at, f.gc_chat, f.gc_link);
+          if (cf) { clash.push(`#${no}: ${gapMsg(cf)}`); continue; }
+        }
+        if (at) await q(`UPDATE tour_fixtures SET status='pending', pdate=$2, start_at=$3, rem_sent=0 WHERE id=$1`, [f.id, label, at]);
+        else await q(`UPDATE tour_fixtures SET status='pending', pdate=$2 WHERE id=$1`, [f.id, label]);
+        done.push(`#${no} · ${label}${at ? ' · ' + fmtIst(at).replace(/^\d+ \w+, /, '') : ''}`);
+        const note = `🕒 <b>NEW DATE · #${f.no}</b>\n<blockquote><b>${escapeHtml(capName(caps, f.t1))}</b> ⚔ <b>${escapeHtml(capName(caps, f.t2))}</b></blockquote>📅 <b>${escapeHtml(label)}</b>${at ? `\n⏰ ${fmtIst(at)}` : ''}`;
+        for (const c of tourChats(t)) if (c < 0 && !(ctx.chat && Number(c) === Number(ctx.chat.id))) await tSay(bot.telegram, c, note);
+        for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, note);
+      }
+    }
+    let out = done.length ? `✅ Updated ${done.length} match${done.length > 1 ? 'es' : ''}\n<blockquote>${done.map(escapeHtml).join('\n')}</blockquote>` : 'No match was updated.';
+    if (missing.length) out += `\nNot found or already played: ${[...new Set(missing)].map((n) => '#' + n).join(', ')}`;
+    if (bad.length) out += `\nI could not read: ${bad.map(escapeHtml).join(' | ')}\nExamples: 12 Dec · 12/12 · 2026-12-12`;
+    if (clash.length) out += '\n\n' + clash.map(escapeHtml).join('\n');
+    return ctx.reply(out, { parse_mode: 'HTML' });
+  } catch (e) { console.error('fixdate:', e.message); return ctx.reply('Could not change the date. Please try again.'); }
 });
 async function addFixture(t, a, b) {
   const no = ((await q(`SELECT COALESCE(MAX(no),0)::int AS m FROM tour_fixtures WHERE tid=$1`, [t.id])).rows[0].m) + 1;
   const gs = (await q(`SELECT telegram_id, grp FROM tournament_players WHERE tid=$1 AND telegram_id = ANY($2::bigint[]) AND role='captain'`, [t.id, [a, b]])).rows;
   const grp = gs.length === 2 && gs[0].grp && gs[0].grp === gs[1].grp ? gs[0].grp : null;
   await q(`INSERT INTO tour_fixtures (tid, no, round, t1, t2, grp) VALUES ($1,$2,0,$3,$4,$5)`, [t.id, no, a, b, grp]);
+  // a disqualified team: the opponent gets a free win straight away
+  try {
+    await timeInit();
+    const dq = (await q(`SELECT telegram_id FROM tournament_players WHERE tid=$1 AND role='captain' AND disq=TRUE AND telegram_id = ANY($2::bigint[])`, [t.id, [a, b]])).rows.map((r) => Number(r.telegram_id));
+    if (dq.length === 1) await q(`UPDATE tour_fixtures SET status='done', winner=$3, walkover=TRUE WHERE tid=$1 AND no=$2`, [t.id, no, Number(a) === dq[0] ? b : a]);
+  } catch (e) { console.error('addFixture dq:', e.message); }
   return no;
 }
 const tourChats = (t) => [...new Set([Number(t.auction_chat_id || t.group_chat_id), Number(t.group_chat_id)])];
@@ -16899,24 +16954,6 @@ bot.command(['postpone', 'postponed'], async (ctx) => {
   for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
   if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
 });
-bot.command(['pdate', 'setdate', 'reschedule'], async (ctx) => {
-  const tg = await tourTarget(ctx);
-  if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
-  const { t } = tg;
-  if (!(await tourAuth(ctx, t))) return ctx.reply('Only the host or a group admin can set the date.', trep(ctx));
-  const m = cmdArgs(ctx).trim().match(/^#?(\d{1,3})\s+(.+)$/);
-  if (!m) return ctx.reply(`${pe('warn')} Usage: /pdate &lt;match no&gt; &lt;date&gt;\nExample: /pdate 4 Sunday 8 PM`, trep(ctx));
-  const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status IN ('pending','postponed')`, [t.id, parseInt(m[1], 10)])).rows[0];
-  if (!f) return ctx.reply(`${pe('no')} That match does not exist or is already finished.`, trep(ctx));
-  const date = m[2].trim().slice(0, 40);
-  await q(`UPDATE tour_fixtures SET status='pending', pdate=$2 WHERE id=$1`, [f.id, date]);
-  const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
-  const text = `${pe('clock')} <b>NEW DATE · #${f.no}</b>\n<blockquote><b>${escapeHtml(capName(caps, f.t1))}</b> ${pe('swords')} <b>${escapeHtml(capName(caps, f.t2))}</b></blockquote>${pe('list')} <b>${escapeHtml(date)}</b>`;
-  for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
-  for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
-});
-
-
 // ── Net run rate: cumulative (total runs / total overs), never an average of match NRRs ──
 // All out = the full quota of overs is counted. Abandoned / no-result matches (no balls bowled) are skipped.
 async function nrrMap(t, fxRows) {
@@ -17041,7 +17078,9 @@ async function statsCmd(ctx, kind, tIn) {
     return ctx.reply(o, trep(ctx));
   }
   const meta = extra[kind] || { orange: ['🟠 <b>ORANGE CAP</b> · most runs', 'runs', 'runs'], purple: ['🟣 <b>PURPLE CAP</b> · most wickets', 'wkts', 'wkts'], mvp: ['⭐ <b>MVP</b> · runs + 25 per wicket', 'mvp', 'pts'] }[kind];
-  const top = st.filter((x) => x[meta[1]] > 0).sort((a, b) => b[meta[1]] - a[meta[1]]).slice(0, 10);
+  let top = st.filter((x) => x[meta[1]] > 0).sort((a, b) => b[meta[1]] - a[meta[1]]).slice(0, 10);
+  // ties: fewer balls and a better economy / strike rate go on top (same order as the boards)
+  if (kind === 'orange' || kind === 'purple') top = (await tourBoardData(t))[kind].map((x) => ({ ...x, name: x.raw, [meta[1]]: kind === 'orange' ? x.runs : x.wkts }));
   let s = `${meta[0]}\n<i>${escapeHtml(t.name)}</i>\n\n`;
   if (!top.length) s += 'No tournament match is finished yet.';
   top.forEach((x, i) => { s += `<blockquote>${i === 0 ? '👑' : i + 1 + '.'} <b>${escapeHtml(x.name)}</b> · ${x[meta[1]]} ${meta[2]}</blockquote>`; });
@@ -17853,8 +17892,8 @@ function whenFor(txt, f) {
   }
   return parseMatchTime(txt);
 }
-const MATCH_USAGE = 'Usage: /match &lt;match no&gt; &lt;time&gt; &lt;group link&gt;\nExample: /match 12 7:30 pm https://t.me/+xxxx\nSeveral matches, same time: /match 12,13 7:30 pm\nMany matches at once (one per line):\n<code>/match MPL\n1 7:30 pm https://t.me/+aaaa\n2 9 pm https://t.me/+bbbb\n3 7:30 pm</code>\nAll matches without a time: /match all 7:30 pm\nThe date is taken from the match date, so only the time is needed.';
-bot.command(['match', 'setmatch'], async (ctx) => {
+const MATCH_USAGE = 'Usage: /match &lt;match no&gt; &lt;time&gt; &lt;group link&gt;\nExample: /match 12 7:30 pm https://t.me/+xxxx\nSeveral matches, same time: /match 12,13 7:30 pm\nMany matches at once (one per line):\n<code>/match MPL 37 7 https://t.me/+aaaa\n38 8 https://t.me/+bbbb\n39 9:30</code>\nThe first line has the tournament name, the next lines only match no, time and group link. A time without am/pm is taken as PM.\nAll matches without a time: /match all 7:30 pm\nThe date is taken from the match date, so only the time is needed.';
+bot.command(['match', 'setmatch', 'mass', 'bulkmatch'], async (ctx) => {
   try {
     await timeInit();
     const lines = String(cmdArgs(ctx)).split(/\n/).map((x) => x.trim()).filter(Boolean);
@@ -17875,7 +17914,7 @@ bot.command(['match', 'setmatch'], async (ctx) => {
       if (!isAll && !nos) { bad.push(line); continue; }
       const rest = tok.slice(1).join(' ');
       const lk = LINK_RE.exec(rest);
-      const timeTxt = rest.replace(LINK_RE, ' ').trim();
+      const timeTxt = rest.replace(LINK_RE, ' ').replace(/(^|\s)[\/|,\-]+(?=\s|$)/g, ' ').replace(/\s+/g, ' ').trim();
       if (!lk && !timeTxt) { bad.push(line); continue; }
       if (isAll) nos = (await q(`SELECT no FROM tour_fixtures WHERE tid=$1 AND status='pending' AND start_at IS NULL ORDER BY no`, [t.id])).rows.map((r) => Number(r.no));
       const chat = lk ? await resolveGcChat(lk[0]) : null;
@@ -18340,12 +18379,12 @@ async function tourBoardData(t) {
   const capOf = (id) => { const p = pl.find((x) => Number(x.telegram_id) === Number(id)); if (!p) return null; return p.role === 'captain' ? p : pl.find((x) => x.role === 'captain' && Number(x.telegram_id) === Number(p.owner_id)); };
   const row = (x) => {
     const e = get(x.id), p = pl.find((y) => Number(y.telegram_id) === Number(x.id)), c = capOf(x.id);
-    return { id: x.id, raw: x.name, name: posterName({ first_name: x.name, username: p && p.username }, 'Player'), team: c ? posterName({ first_name: tm(c) }, 'Team') : '', m: e.m, runs: x.runs, hs: x.hs, sr: e.balls ? (x.runs * 100) / e.balls : 0, wkts: x.wkts, bw: x.bw, br: x.br, econ: e.bb ? (e.rc * 6) / e.bb : 0, pom: e.pom, mvp: x.mvp };
+    return { id: x.id, raw: x.name, name: posterName({ first_name: x.name, username: p && p.username }, 'Player'), team: c ? posterName({ first_name: tm(c) }, 'Team') : '', m: e.m, runs: x.runs, hs: x.hs, sr: e.balls ? (x.runs * 100) / e.balls : 0, balls: e.balls, bb: e.bb, wkts: x.wkts, bw: x.bw, br: x.br, econ: e.bb ? (e.rc * 6) / e.bb : 0, pom: e.pom, mvp: x.mvp };
   };
   const all = st.map(row);
   return {
-    orange: all.filter((x) => x.runs > 0).sort((a, b) => b.runs - a.runs || b.sr - a.sr).slice(0, 10),
-    purple: all.filter((x) => x.wkts > 0).sort((a, b) => b.wkts - a.wkts || a.econ - b.econ).slice(0, 10),
+    orange: all.filter((x) => x.runs > 0).sort((a, b) => b.runs - a.runs || (a.balls || 9999) - (b.balls || 9999) || b.sr - a.sr).slice(0, 10),
+    purple: all.filter((x) => x.wkts > 0).sort((a, b) => b.wkts - a.wkts || (a.bb || 9999) - (b.bb || 9999) || a.econ - b.econ).slice(0, 10),
     mvp: all.filter((x) => x.mvp > 0).sort((a, b) => b.mvp - a.mvp).slice(0, 10),
     done: (await q(`SELECT COUNT(*)::int AS c FROM tour_fixtures WHERE tid=$1 AND status='done'`, [t.id])).rows[0].c,
   };
