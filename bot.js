@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r225-2026-12-07-jersey-more'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r227-2026-12-07-bank'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -11315,6 +11315,7 @@ async function placeBet(telegram, user, m, label, amount) {
     `INSERT INTO bets (match_id, chat_id, telegram_id, team, amount, odds) VALUES ($1,$2,$3,$4,$5,$6)`,
     [String(fresh.id), Number(fresh.group_chat_id), user.id, label, amount, odds]
   );
+  logCoinTx(user.id, -amount, 'bet', 'Bet placed');
   return { ok: true, odds, balance: Number(upd.rows[0].coins) };
 }
 
@@ -12328,6 +12329,7 @@ async function buyFont(id, font) {
     await q(`DELETE FROM card_fonts WHERE telegram_id=$1 AND font=$2`, [Number(id), font]);
     return { ok: false, reason: 'coins' };
   }
+  logCoinTx(id, -F.price, 'shop', 'Card font purchase');
   return { ok: true, coins: pay.rows[0].coins };
 }
 async function ownedThemes(id) {
@@ -12361,6 +12363,7 @@ async function buyTheme(id, theme) {
     await q(`DELETE FROM card_themes WHERE telegram_id=$1 AND theme=$2`, [Number(id), theme]);
     return { ok: false, reason: 'coins' };
   }
+  logCoinTx(id, -T.price, 'shop', 'Card theme purchase');
   return { ok: true, coins: pay.rows[0].coins };
 }
 
@@ -13599,8 +13602,12 @@ async function resolveOwnerTarget(ctx) {
 }
 
 // ── coins ──
-async function addCoins(id, n) {
+async function logCoinTx(id, delta, kind, note) {
+  try { if (delta) await q(`INSERT INTO coin_tx (telegram_id, kind, delta, note) VALUES ($1,$2,$3,$4)`, [Number(id), kind, Math.round(delta), String(note || '').slice(0, 120)]); } catch (e) { console.error('coin_tx:', e.message); }
+}
+async function addCoins(id, n, why) {
   await walletOf(id);
+  if (why !== false) logCoinTx(id, n, 'reward', why || (n > 0 ? 'Reward' : 'Adjustment'));
   const { rows } = await q(
     `UPDATE wallets SET coins = GREATEST(0, coins + $2), updated_at = NOW() WHERE telegram_id=$1 RETURNING coins`,
     [id, n]
@@ -14986,6 +14993,7 @@ bot.action(/^jb:(\d+):([a-z_]+)$/, async (ctx) => {
         return ctx.answerCbQuery(`Not enough coins. You have ${fmtCoins(w.coins)}. Price: ${S.price.toLocaleString('en-US')}. Claim /daily.`, { show_alert: true }).catch(() => {});
       }
       await q(`INSERT INTO jersey_owned (telegram_id, style) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [uid, key]);
+      logCoinTx(uid, -S.price, 'shop', `Jersey: ${S.label}`);
     }
     await q(`INSERT INTO jersey_prefs (telegram_id, style) VALUES ($1,$2) ON CONFLICT (telegram_id) DO UPDATE SET style=EXCLUDED.style`, [uid, key]);
     await ctx.answerCbQuery(`${S.label} unlocked and selected`).catch(() => {});
@@ -15064,6 +15072,178 @@ async function miniStars(matchId, pname, pl) {
   if (list.length && list[0].rating > 5) list[0].star = true;
   return list;
 }
+
+// ── r226: /sendcoins (player to player, with fees) ──
+const SEND_MIN = 100, SEND_MAX = 10000, SEND_GST = 0.10, SEND_OWNER = 0.18;
+const sendDone = new Set();
+function sendFees(amount) {
+  const gst = Math.round(amount * SEND_GST), owner = Math.round(amount * SEND_OWNER);
+  return { gst, owner, net: amount - gst - owner };
+}
+async function sendName(id) {
+  try {
+    const r = (await q(`SELECT first_name, last_name, username FROM users WHERE telegram_id=$1`, [id])).rows[0];
+    if (!r) return String(id);
+    const n = [r.first_name, r.last_name].filter(Boolean).join(' ').trim();
+    return n || (r.username ? '@' + r.username : String(id));
+  } catch (_) { return String(id); }
+}
+function sendBreakdown(amount, f) {
+  return `<b>Amount:</b> ${fmtCoins(amount)}\n<b>Bot transaction fee (GST 10%):</b> -${fmtCoins(f.gst)}\n<b>Owner charge (18%):</b> -${fmtCoins(f.owner)}\n<b>Receiver gets:</b> ${fmtCoins(f.net)}`;
+}
+bot.command(['sendcoins', 'sendcoin'], async (ctx) => {
+  try {
+    if (!ctx.from) return;
+    const usage = `<b>SEND COINS</b>\nReply to a player with <code>/sendcoins 500</code>\nor use <code>/sendcoins @username 500</code>\n\n<b>Minimum:</b> ${fmtCoins(SEND_MIN)}  ·  <b>Maximum:</b> ${fmtCoins(SEND_MAX)}\n<i>A 10% bot transaction fee (GST) and an 18% owner charge are deducted from the amount. The receiver gets the rest.</i>`;
+    const t = await resolveOwnerTarget(ctx);
+    const amount = t ? Math.floor(Number(String(t.rest[0] || '').replace(/,/g, ''))) : NaN;
+    if (!t || !Number.isFinite(amount)) return ctx.reply(usage, { parse_mode: 'HTML' });
+    if (Number(t.id) === ctx.from.id) return ctx.reply('You cannot send coins to yourself.');
+    if (Number(t.id) <= 0) return ctx.reply('Please choose a real player.');
+    if (amount < SEND_MIN) return ctx.reply(`The minimum amount is ${fmtCoins(SEND_MIN)} coins.`);
+    if (amount > SEND_MAX) return ctx.reply(`The maximum amount is ${fmtCoins(SEND_MAX)} coins per transfer.`);
+    const known = (await q(`SELECT 1 FROM users WHERE telegram_id=$1`, [t.id])).rows.length;
+    if (!known) return ctx.reply('That player has not used the bot yet. Ask them to send /start first.');
+    await upsertUser(ctx.from).catch(() => {});
+    const w = await walletOf(ctx.from.id);
+    if (Number(w.coins) < amount) return ctx.reply(`Not enough coins. Your balance is ${fmtCoins(w.coins)}.`);
+    const f = sendFees(amount);
+    const to = await sendName(t.id);
+    await ctx.reply(
+      `<b>SEND COINS</b>\n<blockquote><b>From:</b> ${escapeHtml(ctx.from.first_name || String(ctx.from.id))}\n<b>To:</b> ${escapeHtml(to)}</blockquote>\n${sendBreakdown(amount, f)}\n\n<i>Please confirm. This cannot be undone.</i>`,
+      { parse_mode: 'HTML', reply_parameters: { message_id: ctx.message.message_id, allow_sending_without_reply: true },
+        ...Markup.inlineKeyboard([[Markup.button.callback('Confirm', `sc:ok:${ctx.from.id}:${t.id}:${amount}`), Markup.button.callback('Cancel', `sc:no:${ctx.from.id}`)]]) }
+    );
+  } catch (e) { console.error('sendcoins:', e.message); ctx.reply('Something went wrong. Please try again.').catch(() => {}); }
+});
+bot.action(/^sc:no:(\d+)$/, async (ctx) => {
+  if (!ctx.from || ctx.from.id !== Number(ctx.match[1])) return ctx.answerCbQuery('This is not your transfer.', { show_alert: true }).catch(() => {});
+  await ctx.answerCbQuery('Cancelled').catch(() => {});
+  await ctx.editMessageText('<b>SEND COINS</b>\nTransfer cancelled.', { parse_mode: 'HTML' }).catch(() => {});
+});
+bot.action(/^sc:ok:(\d+):(\d+):(\d+)$/, async (ctx) => {
+  try {
+    const from = Number(ctx.match[1]), to = Number(ctx.match[2]), amount = Number(ctx.match[3]);
+    if (!ctx.from || ctx.from.id !== from) return ctx.answerCbQuery('This is not your transfer.', { show_alert: true }).catch(() => {});
+    const key = `${ctx.chat.id}:${ctx.callbackQuery.message.message_id}`;
+    if (sendDone.has(key)) return ctx.answerCbQuery('Already processed.').catch(() => {});
+    sendDone.add(key);
+    if (sendDone.size > 2000) sendDone.delete(sendDone.keys().next().value);
+    if (!(amount >= SEND_MIN && amount <= SEND_MAX) || to === from) return ctx.answerCbQuery('Invalid transfer.', { show_alert: true }).catch(() => {});
+    await walletOf(from); await walletOf(to);
+    const pay = await q(`UPDATE wallets SET coins = coins - $2, updated_at = NOW() WHERE telegram_id=$1 AND coins >= $2 RETURNING coins`, [from, amount]);
+    if (!pay.rowCount) {
+      sendDone.delete(key);
+      const w = await walletOf(from);
+      return ctx.answerCbQuery(`Not enough coins. Your balance is ${fmtCoins(w.coins)}.`, { show_alert: true }).catch(() => {});
+    }
+    const f = sendFees(amount);
+    await addCoins(to, f.net, false);
+    if (f.owner > 0) await addCoins(OWNER_ID, f.owner, false);
+    const left = Number(pay.rows[0].coins);
+    const toName = await sendName(to), fromName = ctx.from.first_name || String(from);
+    await logCoinTx(from, -amount, 'send', `Sent to ${toName} (fees ${fmtCoins(f.gst + f.owner)})`);
+    await logCoinTx(to, f.net, 'receive', `Received from ${fromName}`);
+    if (f.owner > 0) await logCoinTx(OWNER_ID, f.owner, 'fee', `Owner charge from ${fromName}`);
+    await ctx.answerCbQuery('Processing transfer').catch(() => {});
+    // short animation
+    const hd = `<blockquote><b>${escapeHtml(fromName)}</b>  ➜  <b>${escapeHtml(toName)}</b></blockquote>\n`;
+    const bar = (n) => '▰'.repeat(n) + '▱'.repeat(10 - n);
+    const track = (i) => '[' + '·'.repeat(i) + '🪙' + '·'.repeat(10 - i) + ']';
+    const frames = [
+      `<b>TRANSFER INITIATED</b>\n${hd}${bar(1)}  10%`,
+      `<b>VERIFYING ACCOUNTS</b>\n${hd}${bar(3)}  30%`,
+      `<b>DEDUCTING FEES</b>\n${hd}GST ${fmtCoins(f.gst)}  ·  Owner ${fmtCoins(f.owner)}\n${bar(5)}  50%`,
+      `<b>SENDING COINS</b>\n${hd}${track(2)}\n${bar(6)}  60%`,
+      `<b>SENDING COINS</b>\n${hd}${track(6)}\n${bar(8)}  80%`,
+      `<b>SENDING COINS</b>\n${hd}${track(10)}\n${bar(10)}  100%`,
+    ];
+    for (const fr of frames) {
+      await ctx.editMessageText(fr, { parse_mode: 'HTML' }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 750));
+    }
+    await ctx.editMessageText(
+      `<b>COINS SENT</b>  ✅\n${hd}${sendBreakdown(amount, f)}\n\n<b>Your new balance:</b> ${fmtCoins(left)}\n<i>Check your history with /bank</i>`,
+      { parse_mode: 'HTML' }
+    ).catch(() => {});
+    ctx.telegram.sendMessage(to, `<b>COINS RECEIVED</b>\n${escapeHtml(ctx.from.first_name || String(from))} sent you <b>${fmtCoins(f.net)}</b> coins.`, { parse_mode: 'HTML' }).catch(() => {});
+  } catch (e) { console.error('sendcoins confirm:', e.message); }
+});
+
+// ── r227: /bank (balance card + transaction history) ──
+const BANK_PAGE = 6;
+async function renderBankCard(name, bal, uid) {
+  needSharp();
+  const W = 1000, H = 520;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
+    <defs>
+      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b1210"/><stop offset="0.55" stop-color="#120c0c"/><stop offset="1" stop-color="#2a1c0d"/></linearGradient>
+      <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6d98a"/><stop offset="1" stop-color="#b8862b"/></linearGradient>
+      <radialGradient id="glow" cx="0.85" cy="0.1" r="0.7"><stop offset="0" stop-color="#e2b04a" stop-opacity="0.35"/><stop offset="1" stop-color="#e2b04a" stop-opacity="0"/></radialGradient>
+    </defs>
+    <rect width="${W}" height="${H}" rx="34" fill="url(#g)"/>
+    <rect width="${W}" height="${H}" rx="34" fill="url(#glow)"/>
+    <rect x="3" y="3" width="${W - 6}" height="${H - 6}" rx="32" fill="none" stroke="url(#gold)" stroke-width="3" opacity="0.8"/>
+    <rect x="64" y="150" width="92" height="68" rx="12" fill="url(#gold)"/>
+    <line x1="64" y1="184" x2="156" y2="184" stroke="#7a5a18" stroke-width="2"/><line x1="110" y1="150" x2="110" y2="218" stroke="#7a5a18" stroke-width="2"/>
+    <circle cx="${W - 90}" cy="${H - 90}" r="70" fill="none" stroke="#e2b04a" stroke-opacity="0.25" stroke-width="3"/>
+    <circle cx="${W - 130}" cy="${H - 90}" r="70" fill="none" stroke="#e2b04a" stroke-opacity="0.15" stroke-width="3"/>
+  </svg>`;
+  const comps = [];
+  const put = async (txt, px, color, x, y, right) => {
+    const t = await fitText(String(txt), px, 620, color, 14);
+    comps.push({ input: t.data, left: Math.round(right ? x - t.info.width : x), top: Math.round(y) });
+  };
+  await put('MONSTER BANK', 40, '#e2b04a', 64, 52);
+  await put('CRIC MONSTER', 26, '#a69891', W - 64, 60, true);
+  await put('BALANCE', 24, '#a69891', 64, 262);
+  await put(fmtCoins(bal), 92, '#ffffff', 64, 292);
+  await put(String(name || 'PLAYER').toUpperCase().slice(0, 24), 36, '#f3ebe3', 64, 440);
+  await put('A/C  ••••  ' + String(uid).slice(-4), 28, '#e2b04a', W - 64, 450, true);
+  return sharp(Buffer.from(svg)).composite(comps).jpeg({ quality: 90 }).toBuffer();
+}
+const bankDate = (d) => new Date(d).toLocaleString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+async function bankView(from, page, flt) {
+  const uid = from.id;
+  const w = await walletOf(uid);
+  const where = flt === 't' ? `AND kind IN ('send','receive')` : '';
+  const tot = (await q(`SELECT COALESCE(SUM(CASE WHEN delta>0 THEN delta END),0)::bigint AS inn, COALESCE(SUM(CASE WHEN delta<0 THEN -delta END),0)::bigint AS out FROM coin_tx WHERE telegram_id=$1`, [uid])).rows[0];
+  const cnt = Number((await q(`SELECT COUNT(*)::int AS n FROM coin_tx WHERE telegram_id=$1 ${where}`, [uid])).rows[0].n);
+  const pages = Math.max(1, Math.ceil(cnt / BANK_PAGE));
+  page = Math.max(0, Math.min(pages - 1, page));
+  const rows = (await q(`SELECT delta, note, created_at FROM coin_tx WHERE telegram_id=$1 ${where} ORDER BY id DESC LIMIT ${BANK_PAGE} OFFSET ${page * BANK_PAGE}`, [uid])).rows;
+  const nm = [from.first_name, from.last_name].filter(Boolean).join(' ') || String(uid);
+  const img = await renderBankCard(cleanName(nm, String(uid)), Number(w.coins), uid);
+  let cap = `<b>MONSTER BANK</b>\n<blockquote><b>Received:</b> ${fmtCoins(tot.inn)}   ·   <b>Spent:</b> ${fmtCoins(tot.out)}</blockquote>\n<b>${flt === 't' ? 'TRANSFERS' : 'ALL TRANSACTIONS'}</b>  ·  page ${page + 1}/${pages}\n`;
+  if (!rows.length) cap += `\n<i>No transactions yet. They will appear here after your next transfer, bet, daily bonus or purchase.</i>\n`;
+  for (const r of rows) {
+    const d = Number(r.delta);
+    cap += `\n${d > 0 ? '🟢' : '🔴'} <b>${d > 0 ? '+' : '-'}${fmtCoins(Math.abs(d))}</b>  ${escapeHtml(r.note || '')}\n      <i>${bankDate(r.created_at)}</i>`;
+  }
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback('◀ Prev', `bk:${uid}:${Math.max(0, page - 1)}:${flt}`), Markup.button.callback(`${page + 1}/${pages}`, `bkn:${uid}`), Markup.button.callback('Next ▶', `bk:${uid}:${Math.min(pages - 1, page + 1)}:${flt}`)],
+    [Markup.button.callback((flt === 'a' ? '• ' : '') + 'All', `bk:${uid}:0:a`), Markup.button.callback((flt === 't' ? '• ' : '') + 'Transfers', `bk:${uid}:0:t`), Markup.button.callback('Refresh', `bk:${uid}:${page}:${flt}`)],
+  ]);
+  return { img, cap, kb };
+}
+bot.command(['bank', 'passbook'], async (ctx) => {
+  try {
+    if (!ctx.from) return;
+    await upsertUser(ctx.from).catch(() => {});
+    const v = await bankView(ctx.from, 0, 'a');
+    await ctx.replyWithPhoto({ source: v.img }, { caption: v.cap, parse_mode: 'HTML', reply_markup: v.kb.reply_markup, reply_parameters: { message_id: ctx.message.message_id, allow_sending_without_reply: true } });
+  } catch (e) { console.error('bank:', e.message); ctx.reply('Could not open your bank right now.').catch(() => {}); }
+});
+bot.action(/^bkn:\d+$/, (ctx) => ctx.answerCbQuery().catch(() => {}));
+bot.action(/^bk:(\d+):(\d+):([at])$/, async (ctx) => {
+  try {
+    const uid = Number(ctx.match[1]);
+    if (!ctx.from || ctx.from.id !== uid) return ctx.answerCbQuery('This is not your bank. Send /bank to open yours.', { show_alert: true }).catch(() => {});
+    await ctx.answerCbQuery().catch(() => {});
+    const v = await bankView(ctx.from, Number(ctx.match[2]), ctx.match[3]);
+    await ctx.editMessageMedia({ type: 'photo', media: { source: v.img }, caption: v.cap, parse_mode: 'HTML' }, { reply_markup: v.kb.reply_markup }).catch((e) => { if (!/not modified/i.test(e.message)) console.error('bank edit:', e.message); });
+  } catch (e) { console.error('bk:', e.message); }
+});
 const adminFails = new Map();
 async function adminApi(req, res) {
   const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || 'x');
@@ -15314,6 +15494,7 @@ bot.command('daily', async (ctx) => {
     [id, DAILY_COINS + bonus, streak]
   );
   if (!rows.length) return ctx.reply('⏳ Daily bonus already claimed.', reply);
+  logCoinTx(id, DAILY_COINS + bonus, 'daily', 'Daily bonus' + (bonus ? ' + streak bonus' : ''));
   const inCycle = ((streak - 1) % STREAK_DAYS) + 1;
   const left = STREAK_DAYS - inCycle;
   return ctx.reply(
@@ -20209,6 +20390,8 @@ async function main() {
   await q(`CREATE INDEX IF NOT EXISTS match_events_mid ON match_events (match_id)`).catch(() => {});
   await q(`CREATE TABLE IF NOT EXISTS jerseys (telegram_id BIGINT PRIMARY KEY, num INT NOT NULL UNIQUE, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`).catch((e) => console.error('jerseys table:', e.message));
   await q(`ALTER TABLE jerseys ADD COLUMN IF NOT EXISTS changes INT NOT NULL DEFAULT 0`).catch(() => {});
+  await q(`CREATE TABLE IF NOT EXISTS coin_tx (id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, kind TEXT NOT NULL, delta INT NOT NULL, note TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`).catch((e) => console.error('coin_tx table:', e.message));
+  await q(`CREATE INDEX IF NOT EXISTS coin_tx_user ON coin_tx (telegram_id, id DESC)`).catch(() => {});
   await q(`CREATE TABLE IF NOT EXISTS jersey_prefs (telegram_id BIGINT PRIMARY KEY, style TEXT NOT NULL)`).catch(() => {});
   await q(`CREATE TABLE IF NOT EXISTS jersey_owned (telegram_id BIGINT NOT NULL, style TEXT NOT NULL, PRIMARY KEY (telegram_id, style))`).catch(() => {});
   await q(`CREATE TABLE IF NOT EXISTS match_awards (
