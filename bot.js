@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r233-2026-12-08-real3d-shop'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r235-2026-12-08-matchgc-auto'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -18867,10 +18867,9 @@ async function sendReminder(t, f, stage, setNote) {
   if (f.gc_chat) chosen = Number(f.gc_chat); // this match has its own group
   const mention = async (S) => {
     if (!S.c) return '-';
-    const cid = Number(S.c.telegram_id), vid = Number(S.c.vc_id || 0);
-    const useVc = !!(chosen && !(await isInChat(chosen, cid)) && vid);
-    const useId = useVc ? vid : cid;
-    const who = useVc ? (S.vcRow || S.c) : S.c;
+    const cid = Number(S.c.telegram_id);
+    const useId = cid;
+    const who = S.c;
     const uname = who.username ? ' @' + String(who.username).replace(/^@/, '') : '';
     return useId > 0 ? `<a href="tg://user?id=${useId}">${escapeHtml(tName(who))}</a>${uname} · <code>${useId}</code>` : escapeHtml(tm(S.c));
   };
@@ -19089,7 +19088,8 @@ async function gcReplyMw(ctx, next) {
     const cf0 = fx0 ? await gcConflict(fx0.id, fx0.start_at, chat || fx0.gc_chat, lk[0]) : null;
     if (cf0) return ctx.reply(gapMsg(cf0));
     await q(`UPDATE tour_fixtures SET gc_link=$3, gc_chat=COALESCE($4, gc_chat) WHERE tid=$1 AND no=$2`, [t.id, Number(rf[2]), lk[0], chat]);
-    return ctx.reply(`✅ Group saved for match #${rf[2]}. The reminder button will open this group.${chat ? '\nReminders will be sent there.' : `\nTo make me play and remind in that group, add me there and send /matchgc ${t.name} ${rf[2]} inside it.`}`);
+    const nr = fx0 ? await notifyMatchGc(t, { ...fx0, gc_link: lk[0], gc_chat: chat || fx0.gc_chat }, lk[0]) : { sent: 0, failed: 0 };
+    return ctx.reply(`✅ Group saved for match #${rf[2]}. The link was sent to ${nr.sent} player${nr.sent === 1 ? '' : 's'}${nr.failed ? ` (${nr.failed} could not be reached because they have not started the bot)` : ''}. The reminder button will open this group.${chat ? '\nReminders will be sent there.' : `\nTo make me play and remind in that group, add me there and send /matchgc ${t.name} ${rf[2]} inside it.`}`);
   } catch (e) { console.error('gcReply:', e.message); return next(); }
 }
 async function pendingPrompt(tg, chatId, t) {
@@ -19209,6 +19209,66 @@ bot.command(['venue', 'changevenue', 'venuechange', 'setvenue'], async (ctx) => 
     return ctx.reply(out);
   } catch (e) { console.error('venue:', e.message); ctx.reply('Error: ' + e.message); }
 });
+// send the match group link to every player of both teams (captain, VC and squad) in DM
+async function notifyMatchGc(t, f, link) {
+  if (!link) return { sent: 0, failed: 0 };
+  const rows = await tourPlayers(t.id);
+  const caps = rows.filter((r) => r.role === 'captain');
+  const c1 = caps.find((c) => Number(c.telegram_id) === Number(f.t1)), c2 = caps.find((c) => Number(c.telegram_id) === Number(f.t2));
+  if (!c1 || !c2) return { sent: 0, failed: 0 };
+  const ids = new Set();
+  for (const c of [c1, c2]) {
+    ids.add(Number(c.telegram_id)); if (c.vc_id) ids.add(Number(c.vc_id));
+    rows.filter((p) => p.role !== 'captain' && Number(p.owner_id) === Number(c.telegram_id)).forEach((p) => ids.add(Number(p.telegram_id)));
+  }
+  const when = f.start_at ? `\nTime: <b>${fmtIst(f.start_at)}</b>` : '';
+  const text = `🔗 <b>MATCH GROUP</b> · ${escapeHtml(t.name)} · #${f.no}\n<blockquote>${escapeHtml(tm(c1))} vs ${escapeHtml(tm(c2))}</blockquote>Your match will be played in this group. Please join it now.${when}`;
+  let sent = 0, failed = 0;
+  for (const id of ids) {
+    if (!id || id < 0) continue;
+    try { await bot.telegram.sendMessage(id, text, { parse_mode: 'HTML', disable_web_page_preview: true, ...Markup.inlineKeyboard([[Markup.button.url('Join Group', link)]]) }); sent++; } catch (_) { failed++; }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  return { sent, failed };
+}
+// post in the match group and tag both captains and vice captains
+async function tagMatchGc(tg, chatId, t, f) {
+  const rows = await tourPlayers(t.id);
+  const caps = rows.filter((r) => r.role === 'captain');
+  const c1 = caps.find((c) => Number(c.telegram_id) === Number(f.t1)), c2 = caps.find((c) => Number(c.telegram_id) === Number(f.t2));
+  if (!c1 || !c2) return;
+  const tag = (r) => (Number(r.telegram_id) > 0 ? `<a href="tg://user?id=${Number(r.telegram_id)}">${escapeHtml(tName(r))}</a>` : escapeHtml(tName(r)));
+  const side = (c) => {
+    const vc = c.vc_id ? rows.find((x) => Number(x.telegram_id) === Number(c.vc_id)) : null;
+    return `<b>${escapeHtml(tm(c))}</b>\nCaptain: ${tag(c)}${vc ? `\nVice captain: ${tag(vc)}` : ''}`;
+  };
+  const when = f.start_at ? `\nTime: <b>${fmtIst(f.start_at)}</b>` : '';
+  await tg.sendMessage(chatId, `🏏 <b>MATCH GROUP</b> · ${escapeHtml(t.name)} · #${f.no}\n<blockquote>${escapeHtml(tm(c1))} vs ${escapeHtml(tm(c2))}</blockquote>This group is set for your match. Please be ready.${when}\n\n${side(c1)}\n\n${side(c2)}`, { parse_mode: 'HTML', disable_web_page_preview: true });
+}
+// /gc <match no> <tournament> [link] - set the group link of one match
+bot.command('gc', async (ctx) => {
+  try {
+    await timeInit();
+    const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
+    const lk = tok.find((x) => LINK_RE.test(x));
+    const rest = tok.filter((x) => x !== lk);
+    const nTok = rest.find((x) => /^#?\d{1,3}$/.test(x));
+    if (!nTok) return ctx.reply('Usage: /gc <match no> <tournament>\nExample: /gc 3 MPL\nI will then ask you for the match group link.');
+    const no = Number(nTok.replace('#', ''));
+    const ts = await timeTour(ctx, rest.filter((x) => x !== nTok).join(' '));
+    if (!ts.length) return ctx.reply('Only the tournament host or a manager can do this, or no tournament matched that name.');
+    const t = ts[0];
+    const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status='pending'`, [t.id, no])).rows[0];
+    if (!f) return ctx.reply(`Match #${no} was not found in ${t.name}, or it has already been played.`);
+    if (!lk) return askGcLink(ctx, t, no);
+    const chat = await resolveGcChat(lk);
+    const cf = await gcConflict(f.id, f.start_at, chat || f.gc_chat, lk);
+    if (cf) return ctx.reply(gapMsg(cf));
+    await q(`UPDATE tour_fixtures SET gc_link=$2, gc_chat=COALESCE($3, gc_chat) WHERE id=$1`, [f.id, lk, chat]);
+    const r = await notifyMatchGc(t, { ...f, gc_link: lk }, lk);
+    return ctx.reply(`✅ Group saved for match #${no}. The link was sent to ${r.sent} player${r.sent === 1 ? '' : 's'}${r.failed ? ` (${r.failed} could not be reached because they have not started the bot)` : ''}.`);
+  } catch (e) { console.error('gc:', e.message); }
+});
 // run inside the group where a match is played: /matchgc <tournament> <match no>
 bot.command(['matchgc', 'setgc'], async (ctx) => {
   if (!isGroup(ctx)) return ctx.reply('Send this inside the group where the match will be played.');
@@ -19217,14 +19277,19 @@ bot.command(['matchgc', 'setgc'], async (ctx) => {
     const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
     let k = 0; const nameParts = [];
     while (k < tok.length && !parseNos(tok[k])) nameParts.push(tok[k++]);
-    if (k >= tok.length) return ctx.reply('Usage: /matchgc &lt;tournament&gt; &lt;match no&gt;\nExample: /matchgc MPL 1', { parse_mode: 'HTML' });
-    const nos = parseNos(tok[k]);
+    let nos = k < tok.length ? parseNos(tok[k]) : null;
     const ts = await timeTour(ctx, nameParts.join(' '));
     if (!ts.length) return ctx.reply('Only the tournament host or a manager can do this.');
-    const t = ts[0];
+    let t = ts[0];
     let link = null;
     try { const c = await ctx.telegram.getChat(ctx.chat.id); link = c.username ? 'https://t.me/' + c.username : await ctx.telegram.exportChatInviteLink(ctx.chat.id); } catch (_) {}
-    const okNos = [];
+    if (!nos) {
+      const fxa = (await q(`SELECT * FROM tour_fixtures WHERE tid = ANY($1::bigint[]) AND status='pending' AND (gc_chat=$2::bigint OR (gc_link IS NOT NULL AND gc_link=$3::text)) ORDER BY start_at NULLS LAST, no LIMIT 1`, [ts.map((x) => x.id), ctx.chat.id, link || ''])).rows[0];
+      if (!fxa) return ctx.reply('No match found for this group.\nSet it first with /gc <match no> <tournament>, or run /matchgc <tournament> <match no> here.');
+      t = ts.find((x) => Number(x.id) === Number(fxa.tid)) || t;
+      nos = [Number(fxa.no)];
+    }
+    const okNos = [], sentInfo = [];
     for (const no of nos) {
       const fx0 = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status='pending'`, [t.id, no])).rows[0];
       if (!fx0) continue;
@@ -19232,10 +19297,13 @@ bot.command(['matchgc', 'setgc'], async (ctx) => {
       if (cf0) { await ctx.reply(`Match #${no}: ${gapMsg(cf0)}`); continue; }
       await q(`UPDATE tour_fixtures SET gc_chat=$2, gc_link=COALESCE($3, gc_link) WHERE id=$1`, [fx0.id, ctx.chat.id, link]);
       okNos.push(no);
+      const nr = await notifyMatchGc(t, { ...fx0, gc_chat: ctx.chat.id, gc_link: link || fx0.gc_link }, link || fx0.gc_link);
+      sentInfo.push(`#${no}: ${nr.sent} sent${nr.failed ? `, ${nr.failed} not reachable` : ''}`);
+      await tagMatchGc(ctx.telegram, ctx.chat.id, t, fx0).catch((e) => console.error('tagGc:', e.message));
     }
-    if (!okNos.length) return;
+    if (!okNos.length) return ctx.reply(`No pending match found for ${nos.map((n) => '#' + n).join(', ')} in ${t.name}. It may already be played or the number is wrong.`);
     nos.splice(0, nos.length, ...okNos);
-    return ctx.reply(`✅ Match${nos.length > 1 ? 'es' : ''} ${nos.map((n) => '#' + n).join(', ')} will be played and reminded in this group.${link ? '' : '\nI could not create an invite link. Send it with /match <no> <link> if you want the Join Group button.'}`);
+    return ctx.reply(`✅ Match${nos.length > 1 ? 'es' : ''} ${nos.map((n) => '#' + n).join(', ')} will be played and reminded in this group.${sentInfo.length ? '\nGroup link sent to all players in DM: ' + sentInfo.join(' | ') + '.' : ''}${link ? '' : '\nI could not create an invite link. Send it with /match <no> <link> if you want the Join Group button.'}`);
   } catch (e) { console.error('matchgc:', e.message); }
 });
 // ── managers: the host can let others schedule, add/remove teams, edit squads and set times ──
@@ -19362,7 +19430,9 @@ bot.command(['helphost', 'hosthelp', 'hosthelp2'], async (ctx) => {
 <blockquote>/matchtime MPL 1 7:30 pm · set or change a match time (IST)
 /match 12 7:30 pm &lt;group link&gt; · set time and group together
 /match 12,13 7:30 pm &lt;link&gt; · several matches at once
-/matchgc MPL 1 · run inside the group where the match is played
+/matchgc · run inside the match group: finds its match, DMs the link to all players and tags captains and VCs
+/matchgc MPL 1 · same, for a specific match
+/gc 3 MPL · bot asks for the match group link, then sends it to all players
 /venue MPL 3 &lt;group link&gt; · change the group of a match (captains are told)
 /remind MPL 1 · send the reminder now
 /remindgc · use this group for reminders (a link also becomes the button)
