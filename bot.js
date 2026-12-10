@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r240-2026-12-10-symbol-names'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r245-2026-12-10-schedule-gc'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -146,7 +146,7 @@ bot.use(async (ctx, next) => {
   return next();
 });
 // while a /tmatch is being set up (playing XI not confirmed yet) no other match can be started in that group
-const NEW_GAME_CMDS = new Set(['start', 'newmatch', 'solo', 'startsolo', 'vsbot', 'vsbotsolo', 'startteam', 'botteam']);
+const NEW_GAME_CMDS = new Set(['start', 'newmatch', 'solo', 'startsolo', 'vsbot', 'vsbotsolo', 'startteam', 'botteam', 'duel', '1v1']);
 bot.use(async (ctx, next) => {
   try {
     const txt = ctx.message && ctx.message.text;
@@ -2897,6 +2897,7 @@ async function sendMatchBanner(telegram, groupId, m, extraCaption = '') {
 bot.start(async (ctx) => {
   await upsertUser(ctx.from);
   try { await refJoin(ctx); } catch (e) { console.error('ref:', e.message); }
+  if (ctx.startPayload === 'jersey' && ctx.chat && ctx.chat.type === 'private') { try { return await jerseyOpen(ctx); } catch (e) { console.error('jersey start:', e.message); } }
   if (ctx.startPayload === 'ach' && ctx.chat && ctx.chat.type === 'private') { try { return await showAchievements(ctx); } catch (e) { console.error('ach start:', e.message); } }
   // a bowler who had not started the bot yet: deliver the number request now
   if (ctx.chat && ctx.chat.type === 'private') {
@@ -3363,6 +3364,7 @@ bot.command('help', async (ctx) => {
       `/userinfo — your stats card (or reply to / tag someone, or /userinfo <id>)\n\n` +
       `*PRACTICE vs BOT*\n` +
       `/vsbotsolo [3|6] — 1v1 against the bot\n` +
+      `/duel @user — challenge a player: one bats, the other bowls\n` +
       `/botteam 5 or /botteam 10 — your team vs a bot team\n\n` +
       `*TEAM*\n` +
       `/team — create a team lobby (unlimited players)\n` +
@@ -6219,6 +6221,7 @@ bot.action(/^ov:(.+):(\d+)$/, async (ctx) => {
     askRainMode(ctx.telegram, groupId, mm).catch((e) => console.error('rain ask:', e.message));
     await botTeamAssist(m.id);
     await ensureTurnClock(m.id);
+    isTourMatch(m.id).then((yes) => { if (yes) return armInningsBreak(m.id, true); }).catch((e) => console.error('start clock:', e.message));
   } catch (e) {
     console.error(e);
     await ctx.answerCbQuery(String(e.message).slice(0, 150), { show_alert: true }).catch(() => {});
@@ -11915,12 +11918,13 @@ async function sendOverEnd(telegram, m, inn, finalOver = false) {
 // Tournament matches: 5 minute break after innings 1. Both captains are tagged; whoever has not sent the openers / bowler gets warned.
 const breakClocks = new Map();
 const BREAK_MS = 5 * 60 * 1000;
-async function armInningsBreak(matchId) {
+async function armInningsBreak(matchId, first = false) {
   const k = mkey(matchId);
   ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout);
+  const wantStatus = first ? 'innings1' : 'innings2';
   const state = async () => {
     const m = await getMatch(matchId);
-    if (!m || m.status !== 'innings2') return null;
+    if (!m || m.status !== wantStatus) return null;
     const inn = await getInnings(matchId);
     if (!inn || Number(inn.balls_bowled) > 0) return null;
     const needBat = !inn.striker_player_id, needBowl = !inn.current_bowler_id;
@@ -11930,21 +11934,60 @@ async function armInningsBreak(matchId) {
   if (!x0) return;
   const gid = Number(x0.m.group_chat_id);
   const tagBat = await capTagOfHtml(x0.m, x0.inn.batting_team), tagBowl = await capTagOfHtml(x0.m, x0.inn.bowling_team);
-  await bot.telegram.sendMessage(gid, `⏳ <b>INNINGS BREAK · 5 minutes</b>\nInnings 2 starts when both captains are ready.\n\n👑 Batting: ${tagBat} — send your openers: <code>/bat 1</code> and <code>/bat 2</code>\n👑 Bowling: ${tagBowl} — send your bowler: <code>/ball 1</code>`, { parse_mode: 'HTML' }).catch(() => {});
+  await bot.telegram.sendMessage(gid, `⏳ <b>${first ? 'INNINGS 1' : 'INNINGS BREAK'} · 5 minutes</b>\n${first ? 'The innings starts' : 'Innings 2 starts'} when both captains are ready.\n\n👑 Batting: ${tagBat} — send your openers: <code>/bat 1</code> and <code>/bat 2</code>\n👑 Bowling: ${tagBowl} — send your bowler: <code>/ball 1</code>\n\n<b>If a captain does not send within 5 minutes, the opponent team gets a free win.</b>`, { parse_mode: 'HTML' }).catch(() => {});
   const lines = (x) => [x.needBat ? `👑 ${tagBat} — you have not sent your <b>openers</b> yet (<code>/bat 1</code>, <code>/bat 2</code>).` : '', x.needBowl ? `👑 ${tagBowl} — you have not sent your <b>bowler</b> yet (<code>/ball 1</code>).` : ''].filter(Boolean).join('\n');
   const mk = (ms, final, label) => setTimeout(async () => {
     try {
       const x = await state();
       if (!x || (!x.needBat && !x.needBowl)) { ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout); breakClocks.delete(k); return; }
-      if (!final) { await bot.telegram.sendMessage(gid, `⏳ <b>${label} left in the innings break</b>\n${lines(x)}`, { parse_mode: 'HTML', disable_notification: true }); return; }
-      await bot.telegram.sendMessage(gid, `⚠️ <b>WARNING · the 5 minute break is over</b>\n${lines(x)}\nThe match is waiting. Please send it right now.`, { parse_mode: 'HTML' });
-      logEv(x.m.id, 'timeout', `INNINGS BREAK OVER: ${x.needBat ? 'batting captain did not send openers. ' : ''}${x.needBowl ? 'bowling captain did not send the bowler.' : ''}`);
-      if (x.needBat) armPickClock(matchId, 'bat').catch(() => {});
-      if (x.needBowl) armPickClock(matchId, 'bowl').catch(() => {});
+      if (!final) { await bot.telegram.sendMessage(gid, `⏳ <b>${label} left</b> to send the openers and the bowler\n${lines(x)}\nOtherwise the opponent gets a free win.`, { parse_mode: 'HTML', disable_notification: true }); return; }
       breakClocks.delete(k);
+      logEv(x.m.id, 'timeout', `START TIME OVER: ${x.needBat ? 'batting captain did not send openers. ' : ''}${x.needBowl ? 'bowling captain did not send the bowler.' : ''}`);
+      const done = await forfeitStartTimeout(x.m, x.inn, x.needBat, x.needBowl);
+      if (!done) {
+        await bot.telegram.sendMessage(gid, `⚠️ <b>WARNING · the 5 minutes are over</b>\n${lines(x)}\nThe match is waiting. Please send it right now.`, { parse_mode: 'HTML' });
+        if (x.needBat) armPickClock(matchId, 'bat').catch(() => {});
+        if (x.needBowl) armPickClock(matchId, 'bowl').catch(() => {});
+      }
     } catch (e) { console.error('break clock:', e.message); }
   }, ms);
   breakClocks.set(k, { t: [mk(BREAK_MS - 120000, false, '2 minutes'), mk(BREAK_MS - 60000, false, '1 minute'), mk(BREAK_MS, true, '')], endAt: Date.now() + BREAK_MS });
+}
+
+// 5 minutes are over and a captain still has not sent the openers / bowler: the opponent gets a free win (tournament matches).
+// Both teams late = no result (1 point each).
+async function forfeitStartTimeout(m, inn, needBat, needBowl) {
+  try {
+    const r = await fixtureOfMatch(m);
+    if (!r) return false;
+    const { t, f } = r;
+    const { rows: mps } = await q(`SELECT telegram_id, team_label FROM match_players WHERE match_id=$1`, [m.id]);
+    const teams = await teamSets(t.id);
+    const lab = labelsFor(mps, teams.get(Number(f.t1)), teams.get(Number(f.t2)));
+    if (!lab) return false;
+    const late = [];
+    if (needBat) late.push(inn.batting_team);
+    if (needBowl) late.push(inn.bowling_team);
+    const lateSet = new Set(late);
+    const caps = (await tourPlayers(t.id)).filter((c) => c.role === 'captain');
+    const gid = Number(m.group_chat_id);
+    let winner = null, text;
+    if (lateSet.size >= 2) {
+      text = `${pe('trophy')} <b>NO RESULT · #${f.no}</b>\n<blockquote>${escapeHtml(capName(caps, f.t1))} ${pe('swords')} ${escapeHtml(capName(caps, f.t2))}</blockquote>Both captains missed the 5 minute limit. The match is cancelled and both teams get <b>1 point</b>.`;
+    } else {
+      const loserLabel = [...lateSet][0];
+      winner = Number(lab.t1 === loserLabel ? f.t2 : f.t1);
+      const lose = Number(lab.t1 === loserLabel ? f.t1 : f.t2);
+      text = `${pe('trophy')} <b>FREE WIN · #${f.no}</b>\n<blockquote>${escapeHtml(capName(caps, winner))} ${pe('swords')} ${escapeHtml(capName(caps, lose))}</blockquote>${escapeHtml(capName(caps, lose))} did not send ${needBat && needBowl ? 'the openers and the bowler' : needBat ? 'the openers' : 'the bowler'} within 5 minutes.\n${pe('crown')} <b>${escapeHtml(capName(caps, winner))}</b> gets the win. 2 points added.`;
+    }
+    await cancelMatchNow(m).catch((e) => console.error('start timeout cancel:', e.message));
+    const upd = await q(`UPDATE tour_fixtures SET status='done', winner=$2, walkover=${winner ? 'TRUE' : 'FALSE'}, match_id=NULL WHERE id=$1 AND status IN ('pending','postponed') RETURNING 1`, [f.id, winner]);
+    if (!upd.rowCount) return false;
+    await bot.telegram.sendMessage(gid, text, { parse_mode: 'HTML' }).catch(() => {});
+    for (const c of tourChats(t)) if (Number(c) !== gid) await tSay(bot.telegram, c, text);
+    for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
+    return true;
+  } catch (e) { console.error('forfeitStartTimeout:', e.message); return false; }
 }
 // Selection clock: while a captain still has to pick a batsman/bowler (team matches).
 // Warnings at start, 60s, 30s, 10s. On time-up: -TURN_PENALTY runs (same as a batsman) and the next limit is 10s shorter (min 30s).
@@ -15159,6 +15202,19 @@ async function jerseyDone(ctx, from, num, replyTo) {
 bot.command('jersey', async (ctx) => {
   try {
     if (!ctx.from) return;
+    if (ctx.chat && ctx.chat.type !== 'private') {
+      const url = `https://t.me/${BOT_USERNAME}?start=jersey`;
+      return await ctx.reply(`👕 <b>JERSEY STORE</b>\n<blockquote>Pick, buy and change your jersey in the bot's private chat.</blockquote>Tap the button below to open it.`, {
+        parse_mode: 'HTML', disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [[{ text: 'Open in bot DM', url }]] },
+        reply_parameters: { message_id: ctx.message.message_id, allow_sending_without_reply: true },
+      });
+    }
+    await jerseyOpen(ctx);
+  } catch (e) { console.error('jersey cmd:', e.message); }
+});
+async function jerseyOpen(ctx) {
+  try {
     const cur = (await jerseyInfo(ctx.from.id)).style, curCat = JERSEY_STYLES[cur].cat;
     const v = await jerseyShow(ctx, ctx.from, curCat, Math.max(0, jerseyList(curCat).indexOf(cur)));
     const sent = await ctx.replyWithPhoto({ source: v.img }, {
@@ -15167,8 +15223,8 @@ bot.command('jersey', async (ctx) => {
     });
     jerseyPrompts.set(`${ctx.chat.id}:${sent.message_id}`, ctx.from.id);
     if (jerseyPrompts.size > 3000) jerseyPrompts.delete(jerseyPrompts.keys().next().value);
-  } catch (e) { console.error('jersey cmd:', e.message); }
-});
+  } catch (e) { console.error('jersey open:', e.message); }
+}
 function jerseyOwnerOk(ctx, uid) {
   if (ctx.from && ctx.from.id === uid) return true;
   ctx.answerCbQuery('This menu is for the player who sent /jersey.', { show_alert: true }).catch(() => {});
@@ -17092,7 +17148,7 @@ bot.command(['auchelp', 'auctionhelp', 'auchelp_cmds'], (ctx) => ctx.reply(
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 bot.command(['tourhelp', 'tournamenthelp'], (ctx) => ctx.reply(
-  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
+  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 // ── schedule, results, points ──
@@ -17198,23 +17254,64 @@ async function scheduleLines(t) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 ORDER BY no`, [t.id])).rows;
   const seen = new Set(), lines = [];
+  // which group each match is played in: finished matches by their saved match, running ones by their players
+  const gcOf = new Map();
+  try {
+    const ids = fx.filter((f) => f.match_id).map((f) => String(f.match_id));
+    const linked = ids.length ? (await q(`SELECT id, group_chat_id, group_title FROM matches WHERE id::text = ANY($1::text[])`, [ids])).rows : [];
+    const byId = new Map(linked.map((r) => [String(r.id), r]));
+    const teams = await teamSets(t.id);
+    const live = fx.some((f) => f.status !== 'done') ? (await q(`SELECT id, group_chat_id, group_title FROM matches WHERE status NOT IN ('completed','cancelled') AND mode='team' ORDER BY id DESC LIMIT 40`)).rows : [];
+    const liveMps = new Map();
+    for (const m of live) liveMps.set(String(m.id), (await q(`SELECT telegram_id, team_label FROM match_players WHERE match_id=$1`, [m.id])).rows);
+    for (const f of fx) {
+      let m = f.match_id ? byId.get(String(f.match_id)) : null;
+      if (!m && f.status !== 'done') {
+        const s1 = teams.get(Number(f.t1)), s2 = teams.get(Number(f.t2));
+        if (s1 && s2) m = live.find((x) => labelsFor(liveMps.get(String(x.id)), s1, s2));
+      }
+      if (m && Number(m.group_chat_id)) gcOf.set(f.id, m);
+    }
+  } catch (e) { console.error('schedule gc:', e.message); }
+  const chatInfo = new Map();
+  const infoOf = async (m) => {
+    const id = Number(m.group_chat_id);
+    if (chatInfo.has(id)) return chatInfo.get(id);
+    let title = m.group_title || '', link = '';
+    try {
+      const c = await bot.telegram.getChat(id);
+      title = c.title || title;
+      link = c.username ? `https://t.me/${c.username}` : c.invite_link || '';
+    } catch (_) {}
+    const v = { title, link };
+    chatInfo.set(id, v);
+    return v;
+  };
   for (const f of fx) {
     const res = f.status === 'done' ? (f.walkover ? `  🎁 <b>Free win</b> · ${escapeHtml(capName(caps, f.winner))}` : f.winner ? `  ✅ <b>${escapeHtml(capName(caps, f.winner))}</b> won` : '  🤝 tied') : f.status === 'postponed' ? '  🕒 postponed' : '';
     const key = [Number(f.t1), Number(f.t2)].sort().join('-') + ':' + (f.stage || 'league');
     const again = seen.has(key); seen.add(key);
     const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : (again ? ' 🔁 Round 2' : (f.grp ? ` ${escapeHtml(f.grp)}` : ''));
-    lines.push(`🏟 <b>#${f.no}</b>${stg} · ${escapeHtml(capName(caps, f.t1))} ⚔ ${escapeHtml(capName(caps, f.t2))}${f.pdate ? `  📅 ${escapeHtml(f.pdate)}` : ''}${fixTime(f)}${res}`);
+    let gcLine = '';
+    const gm = gcOf.get(f.id);
+    if (gm) {
+      const gi = await infoOf(gm);
+      const nm = gi.title ? escapeHtml(gi.title) : 'Match group';
+      gcLine = `\n\n📍 <b>Group:</b> ${gi.link ? `<a href="${escapeHtml(gi.link)}">${nm}</a>` : nm}`;
+    }
+    const when = [f.pdate ? `📅 ${escapeHtml(f.pdate)}` : '', f.start_at && f.status !== 'done' ? `⏰ ${escapeHtml(fmtIst(f.start_at))}` : '', res.trim()].filter(Boolean).join('  ·  ');
+    lines.push(`🏟 <b>MATCH #${f.no}</b>${stg}\n<blockquote>${escapeHtml(capName(caps, f.t1))}  ⚔  ${escapeHtml(capName(caps, f.t2))}</blockquote>${when ? when : ''}${gcLine}`);
   }
   return lines;
 }
 const fixTime = (f) => (f.start_at && f.status !== 'done' ? `  ⏰ ${fmtIst(f.start_at)}` : '');
-// 10 matches per page: keeps every page under the 45 premium emojis one message can carry
+// 7 matches per page: keeps every page under the 45 premium emojis one message can carry
 async function schedulePages(t) {
   const lines = await scheduleLines(t);
   const head = `🏆 <b>SCHEDULE</b> · ${escapeHtml(t.name)}`;
   if (!lines.length) return [head + '\n\nNo match is scheduled yet. The organizer will add matches here.'];
   const pages = [];
-  for (let i = 0; i < lines.length; i += 10) pages.push(head + (lines.length > 10 ? ` · ${Math.floor(i / 10) + 1}/${Math.ceil(lines.length / 10)}` : '') + '\n\n' + lines.slice(i, i + 10).join('\n\n'));
+  for (let i = 0; i < lines.length; i += 7) pages.push(head + (lines.length > 7 ? ` · ${Math.floor(i / 7) + 1}/${Math.ceil(lines.length / 7)}` : '') + '\n\n' + lines.slice(i, i + 7).join('\n\n'));
   return pages;
 }
 async function scheduleText(t) { return (await schedulePages(t))[0]; }
@@ -18245,6 +18342,47 @@ bot.command(['win', 'walkover'], async (ctx) => {
   const text = `${pe('trophy')} <b>FREE WIN · #${f.no}</b>\n<blockquote>${escapeHtml(tm(w))} ${pe('swords')} ${escapeHtml(lose ? tm(lose) : '-')}</blockquote>${pe('crown')} <b>${escapeHtml(tm(w))}</b> gets the win${stopped ? ' (the live match was stopped)' : ' without playing'}. 2 points added.`;
   for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
   for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
+  if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
+});
+// /noresult <match no>: no result / tie - both teams get 1 point (the live match is stopped)
+bot.command(['noresult', 'nr', 'tiepoint', 'sharepoints'], async (ctx) => {
+  const tg = await tourTarget(ctx);
+  if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
+  const { t } = tg; let f = tg.f;
+  if (!(await tourAuth(ctx, t))) return ctx.reply('Only the host or a group admin can do this.', trep(ctx));
+  const no = parseInt(cmdArgs(ctx).replace('#', '').trim(), 10);
+  if (!f) {
+    if (!no) return ctx.reply(`${pe('warn')} Usage: /noresult &lt;match no&gt;\nExample: /noresult 4\nBoth teams get 1 point each. You can also send it inside the live match group without a number.`, trep(ctx));
+    f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status IN ('pending','postponed')`, [t.id, no])).rows[0];
+    if (!f) return ctx.reply(`${pe('no')} Match #${no} does not exist or is already finished. If a free win was given by mistake, use /unwin ${no} first.`, trep(ctx));
+  }
+  if (await fixtureLinkedDone(f)) return ctx.reply(`${pe('ok')} That match has already finished.`, trep(ctx));
+  const stopped = await stopLiveMatch(t, f, `${pe('stop')} <b>This match was ended by the organizer.</b>\nNo result: both teams get 1 point.`);
+  const upd = await q(`UPDATE tour_fixtures SET status='done', winner=NULL, walkover=FALSE, match_id=NULL WHERE id=$1 AND status IN ('pending','postponed') RETURNING 1`, [f.id]);
+  if (!upd.rowCount) return ctx.reply('That match is already finished.', trep(ctx));
+  const caps = (await tourPlayers(t.id)).filter((c) => c.role === 'captain');
+  const text = `${pe('trophy')} <b>NO RESULT · #${f.no}</b>\n<blockquote>${escapeHtml(capName(caps, f.t1))} ${pe('swords')} ${escapeHtml(capName(caps, f.t2))}</blockquote>Both teams get <b>1 point</b> each${stopped ? ' (the live match was stopped)' : ''}.`;
+  for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
+  for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
+  if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
+});
+// /unwin <match no>: undo a free win given by mistake (the fixture goes back to pending)
+bot.command(['unwin', 'undowin', 'removewin'], async (ctx) => {
+  const tg = await tourTarget(ctx);
+  if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
+  const { t } = tg;
+  if (!(await tourAuth(ctx, t))) return ctx.reply('Only the host or a group admin can undo a free win.', trep(ctx));
+  const no = parseInt(cmdArgs(ctx).replace('#', '').trim(), 10);
+  if (!no) return ctx.reply(`${pe('warn')} Usage: /unwin &lt;match no&gt;\nExample: /unwin 4\nThis removes a free win given by mistake and puts the match back as pending.`, trep(ctx));
+  const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2`, [t.id, no])).rows[0];
+  if (!f) return ctx.reply(`${pe('no')} Match #${no} does not exist.`, trep(ctx));
+  if (f.status !== 'done') return ctx.reply(`Match #${no} is not finished, so there is no free win to remove.`, trep(ctx));
+  if (f.match_id && await fixtureLinkedDone(f)) return ctx.reply(`${pe('warn')} Match #${no} was played, it is not a free win. This command cannot undo a played match.`, trep(ctx));
+  const r = await q(`UPDATE tour_fixtures SET status='pending', winner=NULL, walkover=FALSE, match_id=NULL WHERE id=$1 AND status='done' RETURNING no`, [f.id]);
+  if (!r.rowCount) return ctx.reply('Nothing changed.', trep(ctx));
+  const caps = (await tourPlayers(t.id)).filter((c) => c.role === 'captain');
+  const text = `${pe('ok')} <b>FREE WIN REMOVED · #${no}</b>\n<blockquote>${escapeHtml(capName(caps, f.t1))} ${pe('swords')} ${escapeHtml(capName(caps, f.t2))}</blockquote>The result was removed and the points were taken back. The match is pending again.`;
+  for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
   if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
 });
 bot.command(['postpone', 'postponed'], async (ctx) => {
@@ -19492,6 +19630,72 @@ async function propBidMw(ctx, next) {
     await say(`✅ Bid placed: ${side.toUpperCase()} ${fmtCoins(amt)} at ${odds.toFixed(1)}x\nIf you win you get ${fmtCoins(Math.floor(amt * odds))}. Balance: ${fmtCoins(Number(pay.rows[0].coins))}`);
   } catch (e) { console.error('propBid:', e.message); return next(); }
 }
+
+// ── /duel (alias /1v1): challenge one player. One bats, the other bowls; the roles swap when the batter is out ──
+const duelPending = new Map(); // key -> { chat, from, to, balls, msg }
+const duelDone = new Set();
+bot.command(['duel', '1v1'], async (ctx) => {
+  try {
+    if (!isGroup(ctx)) return ctx.reply('Use /duel inside a group. Reply to a player or send /duel @username.');
+    if (await getActiveMatch(ctx.chat.id)) return ctx.reply('A match is already running in this group. The host can use /endmatch to stop it.');
+    const t = await resolveOwnerTarget(ctx);
+    if (!t) return ctx.reply('Challenge someone: reply to their message with /duel, or send /duel @username\nOptional: /duel @username 6 (bowler changes every 6 balls, default 3).');
+    if (Number(t.id) === ctx.from.id) return ctx.reply('You cannot challenge yourself.');
+    const rep = ctx.message.reply_to_message;
+    if (rep && rep.from && rep.from.id === t.id && rep.from.is_bot) return ctx.reply('Please challenge a real player.');
+    const urow = (await q(`SELECT telegram_id, username, first_name, last_name FROM users WHERE telegram_id=$1`, [t.id])).rows[0] || {};
+    const opp = rep && rep.from && rep.from.id === t.id ? rep.from : { id: t.id, username: urow.username, first_name: urow.first_name, last_name: urow.last_name };
+    const balls = t.rest.includes('6') ? 6 : 3;
+    await upsertUser(ctx.from).catch(() => {});
+    const key = `${ctx.chat.id}:${ctx.from.id}:${opp.id}`;
+    const sent = await ctx.reply(`⚔️ <b>1v1 DUEL</b>\n<blockquote>${escapeHtml(mn(ctx.from))}  vs  ${escapeHtml(mn(opp))}</blockquote>${escapeHtml(mn(opp))}, do you accept this challenge?\nOne player bats, the other bowls. Highest score wins.\n<i>The challenge expires in 90 seconds.</i>`, {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([[Markup.button.callback('Accept', `du:ok:${ctx.from.id}:${opp.id}:${balls}`), Markup.button.callback('Decline', `du:no:${ctx.from.id}:${opp.id}:${balls}`)]]),
+    });
+    duelPending.set(key, { chat: ctx.chat.id, msg: sent.message_id, opp });
+    setTimeout(async () => {
+      if (!duelPending.has(key)) return;
+      duelPending.delete(key);
+      await ctx.telegram.editMessageText(ctx.chat.id, sent.message_id, undefined, '⌛ The duel challenge expired.').catch(() => {});
+    }, 90 * 1000);
+  } catch (e) { console.error('duel:', e.message); }
+});
+bot.action(/^du:(ok|no):(-?\d+):(-?\d+):(3|6)$/, async (ctx) => {
+  try {
+    const [, act, fromId, oppId, balls] = ctx.match;
+    const key = `${ctx.chat.id}:${fromId}:${oppId}`;
+    const pend = duelPending.get(key);
+    if (!pend) return ctx.answerCbQuery('This challenge is no longer active.').catch(() => {});
+    if (act === 'no') {
+      if (ctx.from.id !== Number(oppId) && ctx.from.id !== Number(fromId)) return ctx.answerCbQuery('Only the two players can do this.', { show_alert: true }).catch(() => {});
+      duelPending.delete(key);
+      await ctx.answerCbQuery('Challenge cancelled.').catch(() => {});
+      return ctx.editMessageText(ctx.from.id === Number(oppId) ? '❌ The challenge was declined.' : '❌ The challenge was withdrawn.').catch(() => {});
+    }
+    if (ctx.from.id !== Number(oppId)) return ctx.answerCbQuery('Only the challenged player can accept.', { show_alert: true }).catch(() => {});
+    if (duelDone.has(key)) return ctx.answerCbQuery().catch(() => {});
+    duelDone.add(key);
+    duelPending.delete(key);
+    if (await getActiveMatch(ctx.chat.id)) { duelDone.delete(key); return ctx.editMessageText('A match started in this group in the meantime. Challenge again after it ends.').catch(() => {}); }
+    await ctx.answerCbQuery('Duel accepted!').catch(() => {});
+    const challenger = (await q(`SELECT telegram_id, username, first_name, last_name FROM users WHERE telegram_id=$1`, [Number(fromId)])).rows[0] || { telegram_id: Number(fromId) };
+    await upsertUser(ctx.from).catch(() => {});
+    const { rows } = await q(
+      `INSERT INTO matches (group_chat_id, group_title, mode, host_telegram_id, team_size, total_overs, max_overs_per_bowler, status)
+       VALUES ($1,$2,'solo',$3,$4,$5,$6,'waiting') RETURNING *`,
+      [ctx.chat.id, ctx.chat.title || null, Number(fromId), 2, DEFAULT_OVERS, MAX_BOWLER_OVERS]
+    );
+    const m = rows[0];
+    await q(`UPDATE matches SET spam_free=FALSE, solo_balls=$2 WHERE id=$1`, [m.id, Number(balls)]);
+    for (const L of ['A', 'B']) await q(`INSERT INTO match_teams (match_id, team_label) VALUES ($1,$2)`, [m.id, L]);
+    await q(`INSERT INTO match_players (match_id, telegram_id, team_label, roster_position, username, first_name, last_name, is_captain) VALUES ($1,$2,'A',1,$3,$4,$5,TRUE)`, [m.id, Number(fromId), challenger.username || null, challenger.first_name || null, challenger.last_name || null]);
+    await q(`INSERT INTO match_players (match_id, telegram_id, team_label, roster_position, username, first_name, last_name, is_captain) VALUES ($1,$2,'A',2,$3,$4,$5,FALSE)`, [m.id, ctx.from.id, ctx.from.username || null, ctx.from.first_name || null, ctx.from.last_name || null]);
+    await q(`UPDATE match_teams SET captain_id=$2 WHERE match_id=$1 AND team_label='A'`, [m.id, Number(fromId)]);
+    touchMatch(m.id);
+    await ctx.editMessageText('✅ Duel accepted. The match is starting...').catch(() => {});
+    await beginSoloFromLobby(m.id, ctx.chat.id, ctx.telegram);
+  } catch (e) { console.error('duel action:', e.message); ctx.answerCbQuery('Something went wrong.').catch(() => {}); }
+});
 
 // ── Strategic timeout: every team gets one 2:30 timeout per innings (captain sends /timeout) ──
 const TIMEOUT_MS = 150 * 1000;
