@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r235-2026-12-08-matchgc-auto'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r240-2026-12-10-symbol-names'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -128,6 +128,7 @@ bot.use((ctx, next) => {
 // typo auto-correct disabled (typoMw kept for reference)
 bot.use((ctx, next) => impactReplyMw(ctx, next));
 bot.use((ctx, next) => jerseyReplyMw(ctx, next));
+bot.use((ctx, next) => propBidMw(ctx, next));
 bot.use((ctx, next) => gcReplyMw(ctx, next));
 bot.use(r50Gate); // ban list + owner feedback replies (defined below)
 // menus belong to the person who sent the command: anybody else gets told to use their own buttons
@@ -984,12 +985,42 @@ const FONT_FAMILY = 'DejaVu Sans Condensed Bold';
 const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 // Only plain printable ASCII is drawn on the cards (the font has no emoji / regional glyphs)
+// look-alike letters that NFKD does not turn into plain ASCII (small caps, Cyrillic/Greek twins, stylised marks)
+const NAME_LOOKALIKE = (() => {
+  const m = {};
+  const add = (from, to) => { [...from].forEach((ch, i) => { m[ch] = to[i]; }); };
+  add('ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.replace('X', 'X'));
+  add('ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡʏᴢ', 'ABCDEFGHIJKLMNOPQRSTUVWYZ');
+  add('АВСЕНІЈКМОРЅТХУаеорсухіјѕ', 'ABCEHIJKMOPSTXYaeopcyxijs');
+  add('ΑΒΕΖΗΙΚΜΝΟΡΤΥΧαινοτυ', 'ABEZHIKMNOPTYXainoty');
+  add('ɑɡɩɴʀɢʜɪ', 'agiNRGHI');
+  add('ꓮꓐꓚꓓꓰꓝꓖꓧꓲꓙꓗꓡꓟꓠꓳꓑꓤꓢꓔꓴꓦꓪꓫꓬꓜ', 'ABCDEFGHIJKLMNOPRSTUVWXYZ'.slice(0, 25));
+  m['ǫ'] = 'Q'; m['ꞯ'] = 'Q'; m['ɢ'] = 'G'; m['ʟ'] = 'L'; m['ᴍ'] = 'M'; m['ᴇ'] = 'E'; m['ʙ'] = 'B'; m['ᴅ'] = 'D'; m['ᴊ'] = 'J'; m['ᴋ'] = 'K'; m['ᴡ'] = 'W'; m['ᴢ'] = 'Z'; m['ᴠ'] = 'V'; m['ᴜ'] = 'U';
+  return m;
+})();
 function cleanName(s, fallback = 'Player') {
-  // fancy letters (bold / script / full-width) become plain ASCII first, anything else that cannot be drawn is dropped
+  // fancy letters (bold / script / full-width / small caps / look-alikes) become plain ASCII first, anything else that cannot be drawn is dropped
   let t = String(s || '');
-  try { t = t.normalize('NFKD').replace(/[\u0300-\u036f]/g, ''); } catch (_) {}
-  const c = t.replace(/[^\x20-\x7E]/g, '').replace(/\s+/g, ' ').trim();
+  try { t = t.normalize('NFKD').replace(/[̀-ͯ]/g, ''); } catch (_) {}
+  t = Array.from(t).map((ch) => NAME_LOOKALIKE[ch] || ch).join('');
+  // keep symbols and emoji too, but only those that some installed font can really draw (otherwise they would show as empty boxes)
+  t = t.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufe00-\ufe0f]/g, '');
+  const c = Array.from(t).filter((ch) => (ch >= ' ' && ch <= '~') || glyphDrawable(ch)).join('').replace(/\s+/g, ' ').trim();
   return c || fallback;
+}
+const glyphCache = new Map();
+let noFcList = false;
+function glyphDrawable(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp < 0xa0 || noFcList) return false;
+  if (glyphCache.has(cp)) return glyphCache.get(cp);
+  let ok = false;
+  try {
+    const out = require('child_process').execFileSync('fc-list', [':charset=' + cp.toString(16), 'family'], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    ok = out.trim().length > 0;
+  } catch (e) { if (e && e.code === 'ENOENT') noFcList = true; }
+  glyphCache.set(cp, ok);
+  return ok;
 }
 // first usable name for a poster: full name, then first name, last name, username (half a name is better than "Player")
 function posterName(r, fallback = 'Player') {
@@ -1398,7 +1429,8 @@ async function sendTourSummaryPoster(telegram, groupId, m, aw, winner) {
   const targets = new Set([Number(groupId)]);
   if (t && t.group_chat_id) targets.add(Number(t.group_chat_id));
   for (const cid of targets) {
-    await telegram.sendPhoto(cid, { source: img }, { caption: cap, parse_mode: 'HTML' }).catch((e) => console.error('summary poster send:', e.message));
+    const sentP = await telegram.sendPhoto(cid, { source: img }, { caption: cap, parse_mode: 'HTML' }).catch((e) => { console.error('summary poster send:', e.message); return null; });
+    if (sentP && sentP.message_id) await telegram.pinChatMessage(cid, sentP.message_id, { disable_notification: true }).catch((e) => console.error('pin poster:', e.message));
   }
 }
 
@@ -4034,7 +4066,8 @@ async function sendTeamFinal(telegram, groupId, m, caption, extra = {}) {
         motm: motm ? { dp: dps[4], name: cardName(motm) } : null,
       },
     });
-    await telegram.sendPhoto(groupId, { source: img }, { caption, parse_mode: 'Markdown' });
+    const sentF = await telegram.sendPhoto(groupId, { source: img }, { caption, parse_mode: 'Markdown' });
+    if (sentF && sentF.message_id) await telegram.pinChatMessage(groupId, sentF.message_id, { disable_notification: true }).catch((e) => console.error('pin summary:', e.message));
   } catch (e) {
     await reportCardError('Team final card', e);
     await telegram.sendMessage(
@@ -7020,11 +7053,12 @@ async function applyTeamDelta(m, label, delta) {
   }
   await q(`UPDATE match_teams SET penalty_runs=COALESCE(penalty_runs,0)+$3 WHERE match_id=$1 AND team_label=$2`, [m.id, label, delta]);
 }
-async function applyTeamPenalty(m, label, reason) {
-  await logPenalty(m.id, label, -TURN_PENALTY, reason || 'timeout', 'timeout');
+async function applyTeamPenalty(m, label, reason, amount) {
+  const amt = Number(amount) > 0 ? Number(amount) : TURN_PENALTY;
+  await logPenalty(m.id, label, -amt, reason || 'timeout', 'timeout');
   const cur = await getInnings(m.id);
   if (cur && cur.batting_team === label) {
-    await q(`UPDATE innings SET total_runs=total_runs-$2 WHERE id=$1`, [cur.id, TURN_PENALTY]);
+    await q(`UPDATE innings SET total_runs=total_runs-$2 WHERE id=$1`, [cur.id, amt]);
     return;
   }
   const { rows } = await q(
@@ -7033,14 +7067,14 @@ async function applyTeamPenalty(m, label, reason) {
   );
   if (rows[0]) {
     // this team already batted: its total (and therefore the target) goes down
-    await q(`UPDATE innings SET total_runs=total_runs-$2 WHERE id=$1`, [rows[0].id, TURN_PENALTY]);
-    await q(`UPDATE matches SET target=target-$2 WHERE id=$1 AND target IS NOT NULL`, [m.id, TURN_PENALTY]);
+    await q(`UPDATE innings SET total_runs=total_runs-$2 WHERE id=$1`, [rows[0].id, amt]);
+    await q(`UPDATE matches SET target=target-$2 WHERE id=$1 AND target IS NOT NULL`, [m.id, amt]);
     return;
   }
   // team has not batted yet: its innings will start from the penalty (e.g. -6)
   await q(
     `UPDATE match_teams SET penalty_runs=COALESCE(penalty_runs,0)-$3 WHERE match_id=$1 AND team_label=$2`,
-    [m.id, label, TURN_PENALTY]
+    [m.id, label, amt]
   );
 }
 
@@ -7777,7 +7811,7 @@ bot.hears(/^[0-6]$/, async (ctx) => {
     const m = await getActiveMatch(ctx.chat.id);
     if (!m || !['innings1', 'innings2'].includes(m.status)) return;
     if (m.paused_at) {
-      await ctx.reply('⏸ Test is paused. Use /resume <host_id> (2 votes each team).').catch(() => {});
+      await ctx.reply(m.pause_key === 'TIMEOUT' ? '⏸ A timeout is running. Play resumes automatically.' : '⏸ Test is paused. Use /resume <host_id> (2 votes each team).').catch(() => {});
       return;
     }
     const inn = await getInnings(m.id);
@@ -8307,6 +8341,7 @@ async function finishTeam(telegram, groupId, m, inn2) {
   ]);
   await unpinMatchPins(telegram, groupId, m.id);
   if (m.mode === 'team') settleBets(telegram, groupId, m.id, winner).catch((e) => console.error('settleBets:', e.message));
+  voidProps(telegram, m.id).catch(() => {});
 
   const { rows: inns } = await q(`SELECT * FROM innings WHERE match_id=$1 ORDER BY innings_number`, [m.id]);
   let caption = `🏁 *${fancy(m.mode === 'test' ? 'TEST SERIES OVER' : 'MATCH OVER')}*\n${resultLine}\n`;
@@ -8446,6 +8481,7 @@ async function progressAfterBall(telegram, m0, inn2, isWicket) {
   if (ended) {
     clearTurnClock(m.id);
     await q(`UPDATE innings SET is_completed=TRUE WHERE id=$1`, [inn2.id]);
+    if (!isSolo) resolveProps(telegram, m, inn2, null).catch(() => {});
     // innings finished exactly at the end of an over → graph of that last over
     if (!isSolo && inn2.balls_bowled > 0 && inn2.balls_bowled % 6 === 0) {
       await sendOverEnd(telegram, m, inn2, true).catch((e) => console.error('final over graph:', e.message));
@@ -8483,6 +8519,7 @@ async function progressAfterBall(telegram, m0, inn2, isWicket) {
 
       await telegram.sendMessage(groupId, mid, { parse_mode: 'Markdown' });
       await sendLong(telegram, groupId, await fullScorecard(m.id));
+      isTourMatch(m.id).then((yes) => { if (yes) return armInningsBreak(m.id); }).catch((e) => console.error('innings break:', e.message));
     } else {
       matchFinished = true;
       await finishTeam(telegram, groupId, m, inn2);
@@ -8509,6 +8546,7 @@ async function progressAfterBall(telegram, m0, inn2, isWicket) {
         `👑 ${await capTagOfHtml(m, inn2.batting_team)} — send your <b>new batsman</b>: <code>/bat &lt;no.&gt;</code>` + (await pickListHtml(m, 'bat')),
         { parse_mode: 'HTML' }
       );
+      armPickClock(m.id, 'bat').catch(() => {});
     }
     if (!isSolo && inn2.balls_bowled > 0 && inn2.balls_bowled % 6 === 0) {
       await sendOverEnd(telegram, m, inn2);
@@ -9469,6 +9507,8 @@ const stuckSince = new Map();
 function startMatchWatchdog() {
   setInterval(async () => {
     try {
+      const stuckTo = (await q(`SELECT id FROM matches WHERE pause_key='TIMEOUT' AND paused_at < NOW() - INTERVAL '160 seconds'`)).rows;
+      for (const r of stuckTo) if (!strategicTimeouts.has(mkey(r.id))) endStrategicTimeout(r.id, true).catch(() => {});
       const { rows } = await q(`SELECT id FROM matches WHERE status IN ('innings1','innings2') AND paused_at IS NULL`);
       const seen = new Set();
       for (const r of rows) {
@@ -11845,6 +11885,7 @@ async function sendOverEnd(telegram, m, inn, finalOver = false) {
   const overNo = Math.floor((inn.balls_bowled - 1) / 6) + 1;
   const ovSum = await overSummary(m.id, inn);
   const caption = `🔔 <b>Over ${overNo} complete!</b>\n${ovSum}`;
+  if (m.mode === 'team') await resolveProps(telegram, m, inn, overNo - 1);
   let sent = false;
   try {
     const img = await renderOverGraph(m, inn);
@@ -11865,58 +11906,131 @@ async function sendOverEnd(telegram, m, inn, finalOver = false) {
       const capTag = await capTagOfHtml(m, inn.bowling_team);
       await telegram.sendMessage(groupId, `🎳 <b>Over ${overNo} is done.</b>\n👑 ${capTag} — choose your <b>new bowler</b>: <code>/ball &lt;no.&gt;</code>` + (await pickListHtml(m, 'bowl')), { parse_mode: 'HTML' });
       armPickClock(m.id, 'bowl').catch(() => {});
+      spawnProp(telegram, m, inn, overNo).catch(() => {});
     } catch (e) { console.error('over-end tag failed:', e.message); }
   }
 }
 
+
+// Tournament matches: 5 minute break after innings 1. Both captains are tagged; whoever has not sent the openers / bowler gets warned.
+const breakClocks = new Map();
+const BREAK_MS = 5 * 60 * 1000;
+async function armInningsBreak(matchId) {
+  const k = mkey(matchId);
+  ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout);
+  const state = async () => {
+    const m = await getMatch(matchId);
+    if (!m || m.status !== 'innings2') return null;
+    const inn = await getInnings(matchId);
+    if (!inn || Number(inn.balls_bowled) > 0) return null;
+    const needBat = !inn.striker_player_id, needBowl = !inn.current_bowler_id;
+    return { m, inn, needBat, needBowl };
+  };
+  const x0 = await state();
+  if (!x0) return;
+  const gid = Number(x0.m.group_chat_id);
+  const tagBat = await capTagOfHtml(x0.m, x0.inn.batting_team), tagBowl = await capTagOfHtml(x0.m, x0.inn.bowling_team);
+  await bot.telegram.sendMessage(gid, `⏳ <b>INNINGS BREAK · 5 minutes</b>\nInnings 2 starts when both captains are ready.\n\n👑 Batting: ${tagBat} — send your openers: <code>/bat 1</code> and <code>/bat 2</code>\n👑 Bowling: ${tagBowl} — send your bowler: <code>/ball 1</code>`, { parse_mode: 'HTML' }).catch(() => {});
+  const lines = (x) => [x.needBat ? `👑 ${tagBat} — you have not sent your <b>openers</b> yet (<code>/bat 1</code>, <code>/bat 2</code>).` : '', x.needBowl ? `👑 ${tagBowl} — you have not sent your <b>bowler</b> yet (<code>/ball 1</code>).` : ''].filter(Boolean).join('\n');
+  const mk = (ms, final, label) => setTimeout(async () => {
+    try {
+      const x = await state();
+      if (!x || (!x.needBat && !x.needBowl)) { ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout); breakClocks.delete(k); return; }
+      if (!final) { await bot.telegram.sendMessage(gid, `⏳ <b>${label} left in the innings break</b>\n${lines(x)}`, { parse_mode: 'HTML', disable_notification: true }); return; }
+      await bot.telegram.sendMessage(gid, `⚠️ <b>WARNING · the 5 minute break is over</b>\n${lines(x)}\nThe match is waiting. Please send it right now.`, { parse_mode: 'HTML' });
+      logEv(x.m.id, 'timeout', `INNINGS BREAK OVER: ${x.needBat ? 'batting captain did not send openers. ' : ''}${x.needBowl ? 'bowling captain did not send the bowler.' : ''}`);
+      if (x.needBat) armPickClock(matchId, 'bat').catch(() => {});
+      if (x.needBowl) armPickClock(matchId, 'bowl').catch(() => {});
+      breakClocks.delete(k);
+    } catch (e) { console.error('break clock:', e.message); }
+  }, ms);
+  breakClocks.set(k, { t: [mk(BREAK_MS - 120000, false, '2 minutes'), mk(BREAK_MS - 60000, false, '1 minute'), mk(BREAK_MS, true, '')], endAt: Date.now() + BREAK_MS });
+}
 // Selection clock: while a captain still has to pick a batsman/bowler (team matches).
 // Warnings at start, 60s, 30s, 10s. On time-up: -TURN_PENALTY runs (same as a batsman) and the next limit is 10s shorter (min 30s).
 const pickClocks = new Map();
 const pickMiss = new Map(); // matchId|kind -> time-ups so far
-const PICK_SECONDS = { bowl: 120, bat: 60 };
+const PICK_SECONDS = { bowl: 120, bat: 120 };
 const PICK_MAX_MISS = 4; // 1st time-up is only a warning, then 3 penalties
-async function armPickClock(matchId, kind) {
+const pickTeamMiss = new Map(); // matchId|team -> tournament time-ups so far (cumulative for the whole match)
+async function tourPickCfg(matchId) {
+  await timeInit();
+  const r = (await q(`SELECT t.pick_secs, t.pick_pen FROM tour_fixtures f JOIN tournaments t ON t.id=f.tid WHERE f.match_id::text=$1 LIMIT 1`, [String(matchId)]).catch(() => ({ rows: [] }))).rows[0];
+  const secs = r && Number(r.pick_secs) >= 30 ? Math.min(600, Number(r.pick_secs)) : 120;
+  let pen = [6, 12, 0];
+  if (r && r.pick_pen != null && String(r.pick_pen).trim() !== '') { const p = String(r.pick_pen).split(',').map((x) => Number(x)).filter((x) => Number.isFinite(x) && x >= 0); if (p.length) pen = p; }
+  return { secs, pen };
+}
+const penWord = (n) => (n > 0 ? `-${n} runs` : 'no penalty');
+async function armPickClock(matchId, kind, epi = 0) {
   const k = mkey(matchId);
-  const old = pickClocks.get(k);
+  const ck = k + ':' + kind; // one clock per kind, so a wicket on the last ball of an over keeps both
+  const old = pickClocks.get(ck);
   if (old) old.t.forEach(clearTimeout);
+  const tourM = await isTourMatch(matchId).catch(() => false);
+  const cfg = tourM ? await tourPickCfg(matchId) : null;
   const missN = pickMiss.get(k + kind) || 0;
-  const base = Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, missN - 1));
+  const base = cfg ? cfg.secs : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, missN - 1));
   const missing = async () => {
     const m = await getMatch(matchId);
     if (!m || !['innings1', 'innings2'].includes(m.status)) return null;
     const inn = await getInnings(matchId);
     if (!inn) return null;
-    const need = kind === 'bat' ? !inn.striker_player_id : !inn.current_bowler_id && inn.ball_state === 'idle';
+    const overDone = inn.balls_bowled > 0 && inn.balls_bowled % 6 === 0 && inn.current_bowler_id && inn.current_bowler_id === inn.last_bowler_id;
+    const need = kind === 'bat' ? !inn.striker_player_id : ((!inn.current_bowler_id || overDone) && inn.ball_state === 'idle');
     return need ? { m, inn } : null;
   };
   const what = kind === 'bat' ? 'new batsman: /bat <no.>' : 'new bowler: /ball <no.>';
+  const whatH = what.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const mk = (left) => setTimeout(async () => {
     try {
       const x = await missing();
-      if (!x) { pickMiss.delete(k + kind); return; }
+      if (!x) { if (!cfg) pickMiss.delete(k + kind); return; }
       const team = kind === 'bat' ? x.inn.batting_team : x.inn.bowling_team;
       const tag = await capTagOf(x.m, team);
       const gid = Number(x.m.group_chat_id);
       if (left > 0) {
-        // reminders at 60s, 30s and 10s left, sent silently (no notification sound)
-        await bot.telegram.sendMessage(gid, `⚠️ <b>${left}s left!</b>\n👑 ${await capTagOfHtml(x.m, team)} — send your <b>${what.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</b>`, { parse_mode: 'HTML', disable_notification: true });
+        // reminders at 60s, 30s and 10s left; the captain is tagged (tournament: with sound, other matches: silent)
+        await bot.telegram.sendMessage(gid, `⚠️ <b>${left}s left!</b>\n👑 ${await capTagOfHtml(x.m, team)} — send your <b>${whatH}</b>` + (cfg ? `\nIf you miss it: <b>${penWord(cfg.pen[(pickTeamMiss.get(k + team) || 0)] || 0)}</b>` : ''), { parse_mode: 'HTML', disable_notification: !cfg });
         return;
       }
-      const n = (pickMiss.get(k + kind) || 0) + 1;
-      pickMiss.set(k + kind, n);
-      const pen = n >= 2;
-      if (pen) await applyTeamPenalty(x.m, team);
-      logEv(x.m.id, 'timeout', `CAPTAIN TIMEOUT: Team ${team} captain did not choose the ${kind === 'bat' ? 'new batsman' : 'new bowler'} within ${base}s. ${pen ? 'Penalty -' + TURN_PENALTY + ' runs.' : 'First warning, no penalty.'} (time-up ${n})`);
-      const next = Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, n - 1));
+      let n, pen, amt = TURN_PENALTY;
+      if (cfg) {
+        n = (pickTeamMiss.get(k + team) || 0) + 1;
+        pickTeamMiss.set(k + team, n);
+        amt = cfg.pen[n - 1] || 0;
+        pen = amt > 0;
+      } else {
+        n = (pickMiss.get(k + kind) || 0) + 1;
+        pickMiss.set(k + kind, n);
+        pen = n >= 2;
+      }
+      if (pen) await applyTeamPenalty(x.m, team, 'timeout', amt);
+      logEv(x.m.id, 'timeout', `CAPTAIN TIMEOUT: Team ${team} captain did not choose the ${kind === 'bat' ? 'new batsman' : 'new bowler'} within ${base}s. ${pen ? 'Penalty -' + amt + ' runs.' : cfg ? 'No penalty (free time-up).' : 'First warning, no penalty.'} (time-up ${n})`);
+      const nextBase = cfg ? base : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, n - 1));
+      const nextPen = cfg ? (cfg.pen[n] || 0) : TURN_PENALTY;
+      const again = cfg ? epi + 1 < 3 : n < PICK_MAX_MISS;
       await bot.telegram.sendMessage(gid,
-        `⏰ *TIME UP*\n> ${tag} did not choose within ${base}s.\n${pen ? `> 💥 Penalty: *-${TURN_PENALTY} runs* for Team ${team}  (warning ${n - 1}/${PICK_MAX_MISS - 1})\n` : `> ⚠️ First warning, no penalty this time. Next time-up costs *-${TURN_PENALTY} runs*.\n`}` +
-        (n < PICK_MAX_MISS ? `> 👉 Send your *${what}* (${next}s)` : `> The match is waiting. Send your *${what}* right now.`),
+        `⏰ *TIME UP*\n> ${tag} did not choose within ${base}s.\n` +
+        (cfg ? (pen ? `> 💥 Penalty: *-${amt} runs* for Team ${team}  (time-up #${n})\n` : `> ⚠️ Time-up #${n}: no penalty this time.\n`) + `> Next time-up for this team: *${penWord(nextPen)}*.\n`
+             : (pen ? `> 💥 Penalty: *-${TURN_PENALTY} runs* for Team ${team}  (warning ${n - 1}/${PICK_MAX_MISS - 1})\n` : `> ⚠️ First warning, no penalty this time. Next time-up costs *-${TURN_PENALTY} runs*.\n`)) +
+        (again ? `> 👉 Send your *${what}* (${nextBase}s)` : `> The match is waiting. Send your *${what}* right now.`),
         { parse_mode: 'Markdown' });
-      if (n < PICK_MAX_MISS) armPickClock(matchId, kind).catch(() => {});
+      if (again) armPickClock(matchId, kind, epi + 1).catch(() => {});
     } catch (e) { console.error('pick clock:', e.message); }
   }, (base - left) * 1000);
-  const marks = [60, 30, 10].filter((x) => x <= base);
-  pickClocks.set(k, { t: [...marks.map(mk), mk(0)] });
+  const marks = [60, 30, 10].filter((x) => x < base);
+  pickClocks.set(ck, { t: [...marks.map(mk), mk(0)], endAt: Date.now() + base * 1000, kind, cfg: !!cfg });
+  if (tourM) {
+    try {
+      const m0 = await getMatch(matchId), i0 = await getInnings(matchId);
+      if (m0 && i0) {
+        const team0 = kind === 'bat' ? i0.batting_team : i0.bowling_team;
+        const nxt = cfg.pen[(pickTeamMiss.get(k + team0) || 0)] || 0;
+        await bot.telegram.sendMessage(Number(m0.group_chat_id), `⏱ <b>${base}s</b> to send your ${whatH}\n👑 ${await capTagOfHtml(m0, team0)} — if you miss it: <b>${penWord(nxt)}</b>.`, { parse_mode: 'HTML' });
+      }
+    } catch (_) {}
+  }
 }
 
 // ── partnership ──
@@ -14809,7 +14923,7 @@ function jerseyTplBuf(style) {
 
 const jerseyPrompts = new Map(); // "chat:msg" -> owner telegram id
 function jerseyName(from) {
-  const n = cleanName([from.first_name, from.last_name].filter(Boolean).join(' '), '');
+  const n = cleanName([from.first_name, from.last_name].filter(Boolean).join(' '), '') || cleanName(from.username || '', '');
   return (n || String(from.id)).toUpperCase().slice(0, 28);
 }
 
@@ -18792,6 +18906,8 @@ async function timeInit() {
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS gc_link TEXT`).catch(() => {});
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS gc_chat BIGINT`).catch(() => {});
   await q(`ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS vc_link TEXT`).catch(() => {});
+  await q(`ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS pick_secs INT`).catch(() => {});
+  await q(`ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS pick_pen TEXT`).catch(() => {});
   timeReady = true;
 }
 const IST_MS = 330 * 60000;
@@ -19231,6 +19347,216 @@ async function notifyMatchGc(t, f, link) {
   }
   return { sent, failed };
 }
+
+// /settimer [tournament] <seconds> <penalty 1> [penalty 2] [penalty 3 ...] - host / managers set the captain pick timer and the penalty ladder
+bot.command('settimer', async (ctx) => {
+  try {
+    await timeInit();
+    const tok = String(cmdArgs(ctx)).trim().split(/\s+/).filter(Boolean);
+    const nums = tok.filter((x) => /^\d{1,3}$/.test(x)).map(Number);
+    const name = tok.filter((x) => !/^\d{1,3}$/.test(x)).join(' ');
+    const ts = await timeTour(ctx, name);
+    if (!ts.length) return ctx.reply('Only the tournament host or a manager can do this, or no tournament matched that name.');
+    const t = ts[0];
+    const cur = await q(`SELECT pick_secs, pick_pen FROM tournaments WHERE id=$1`, [t.id]);
+    const cs = cur.rows[0] && Number(cur.rows[0].pick_secs) >= 30 ? Number(cur.rows[0].pick_secs) : 120;
+    const cp = cur.rows[0] && cur.rows[0].pick_pen ? String(cur.rows[0].pick_pen).split(',').map(Number) : [6, 12, 0];
+    const show = (secs, pen) => `Pick timer: <b>${secs}s</b>\n` + pen.map((p, i) => `${['1st', '2nd', '3rd', '4th', '5th', '6th'][i] || (i + 1) + 'th'} time-up: <b>${p > 0 ? '-' + p + ' runs' : 'free (no penalty)'}</b>`).join('\n') + '\nAfter that: free.';
+    if (!nums.length) return ctx.reply(`⏱ <b>${escapeHtml(t.name)}</b>\n${show(cs, cp)}\n\nChange it: <code>/settimer 120 6 12 0</code>\n(seconds, then the penalty for the 1st, 2nd, 3rd time-up. Seconds: 30 to 600.)`, { parse_mode: 'HTML' });
+    const secs = nums[0];
+    if (secs < 30 || secs > 600) return ctx.reply('Seconds must be between 30 and 600.\nExample: /settimer 120 6 12 0');
+    const pen = nums.slice(1, 7);
+    if (!pen.length) return ctx.reply('Please also send the penalty for each time-up.\nExample: /settimer 120 6 12 0');
+    if (pen.some((p) => p > 50)) return ctx.reply('A penalty can be at most 50 runs.');
+    await q(`UPDATE tournaments SET pick_secs=$2, pick_pen=$3 WHERE id=$1`, [t.id, secs, pen.join(',')]);
+    return ctx.reply(`✅ Timer saved for <b>${escapeHtml(t.name)}</b>\n${show(secs, pen)}\n\nIt applies to the next wicket or over, and to every match of this tournament.`, { parse_mode: 'HTML' });
+  } catch (e) { console.error('settimer:', e.message); }
+});
+
+// ── Over bids: after an over the bot posts a yes/no question about the next over; members reply "yes 200" / "no 200" ──
+const PROP_MIN = 50, PROP_MAX = 1000, PROP_WINDOW_MS = 60 * 1000, PROP_CHANCE = 0.6;
+const PROP_KINDS = [
+  { k: 'six', y: 3.0, n: 1.3, bat: true, q: (s) => `Will ${s || 'a batsman'} hit a SIX in the next over?`, f: (r, sid) => r.some((x) => x.runs === 6 && (!sid || x.bid === sid)) },
+  { k: 'four', y: 2.0, n: 1.5, bat: true, q: (s) => `Will ${s || 'a batsman'} hit a FOUR in the next over?`, f: (r, sid) => r.some((x) => x.runs === 4 && (!sid || x.bid === sid)) },
+  { k: 'three', y: 4.0, n: 1.2, q: () => 'Will 3 runs be taken off a single ball in the next over?', f: (r) => r.some((x) => x.runs === 3) },
+  { k: 'two', y: 1.9, n: 1.6, q: () => 'Will a 2 be scored off a ball in the next over?', f: (r) => r.some((x) => x.runs === 2) },
+  { k: 'wkt', y: 2.2, n: 1.6, q: () => 'Will a wicket fall in the next over?', f: (r) => r.some((x) => x.w) },
+  { k: 'r8', y: 2.0, n: 1.7, q: () => 'Will the next over give 8 or more runs?', f: (r) => r.reduce((a, x) => a + x.runs, 0) >= 8 },
+  { k: 'dots', y: 2.1, n: 1.6, q: () => 'Will the next over have 3 or more dot balls?', f: (r) => r.filter((x) => x.runs === 0 && !x.w).length >= 3 },
+];
+let propReady = false;
+async function propInit() {
+  if (propReady) return;
+  await q(`CREATE TABLE IF NOT EXISTS props (id BIGSERIAL PRIMARY KEY, match_id TEXT NOT NULL, chat_id BIGINT NOT NULL, innings_id TEXT NOT NULL, over_idx INT NOT NULL, kind TEXT NOT NULL, subject TEXT, question TEXT NOT NULL, msg_id BIGINT, odds_y NUMERIC(5,2) NOT NULL, odds_n NUMERIC(5,2) NOT NULL, status TEXT NOT NULL DEFAULT 'open', result TEXT, closes_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())`);
+  await q(`CREATE TABLE IF NOT EXISTS prop_bids (id BIGSERIAL PRIMARY KEY, prop_id BIGINT NOT NULL, telegram_id BIGINT NOT NULL, side TEXT NOT NULL, amount BIGINT NOT NULL, odds NUMERIC(5,2) NOT NULL, payout BIGINT, created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (prop_id, telegram_id))`);
+  propReady = true;
+}
+async function spawnProp(telegram, m, inn, overNo) {
+  try {
+    if (m.mode !== 'team' || Math.random() > PROP_CHANCE) return;
+    await propInit();
+    const open = (await q(`SELECT 1 FROM props WHERE match_id=$1 AND status='open' LIMIT 1`, [String(m.id)])).rows.length;
+    if (open) return;
+    const kind = PROP_KINDS[Math.floor(Math.random() * PROP_KINDS.length)];
+    let sid = null, sname = null;
+    if (kind.bat && inn.striker_player_id) { const p = await getPlayer(inn.striker_player_id); if (p) { sid = String(p.id); sname = videoName(p); } }
+    const text = kind.q(sname);
+    const body = `🎯 <b>OVER BID</b>\n<blockquote>${escapeHtml(text)}</blockquote>YES pays <b>${kind.y.toFixed(1)}x</b> · NO pays <b>${kind.n.toFixed(1)}x</b>\nReply to this message with <code>yes 200</code> or <code>no 200</code>\nMin ${PROP_MIN} · Max ${PROP_MAX} coins · closes in 60s`;
+    const sent = await telegram.sendMessage(Number(m.group_chat_id), body, { parse_mode: 'HTML' });
+    await q(`INSERT INTO props (match_id, chat_id, innings_id, over_idx, kind, subject, question, msg_id, odds_y, odds_n, closes_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, NOW() + INTERVAL '60 seconds')`,
+      [String(m.id), Number(m.group_chat_id), String(inn.id), overNo, kind.k, sid, text, sent.message_id, kind.y, kind.n]);
+    setTimeout(async () => {
+      try {
+        const p = (await q(`SELECT id FROM props WHERE match_id=$1 AND msg_id=$2`, [String(m.id), sent.message_id])).rows[0];
+        if (!p) return;
+        const b = (await q(`SELECT side, COUNT(*) c, COALESCE(SUM(amount),0) s FROM prop_bids WHERE prop_id=$1 GROUP BY side`, [p.id])).rows;
+        if (!b.length) return;
+        const g = (sd) => b.find((x) => x.side === sd) || { c: 0, s: 0 };
+        await telegram.sendMessage(Number(m.group_chat_id), `🔒 <b>Bidding closed</b>\nYES: ${g('yes').c} bid${Number(g('yes').c) === 1 ? '' : 's'} · ${fmtCoins(Number(g('yes').s))}\nNO: ${g('no').c} bid${Number(g('no').c) === 1 ? '' : 's'} · ${fmtCoins(Number(g('no').s))}\nThe result comes at the end of the over.`, { parse_mode: 'HTML', reply_to_message_id: sent.message_id }).catch(() => {});
+      } catch (_) {}
+    }, PROP_WINDOW_MS + 500);
+  } catch (e) { console.error('spawnProp:', e.message); }
+}
+// settle every open bid of this innings whose over is finished (overIdx = 0-based over number; null = innings ended, use what was bowled)
+async function resolveProps(telegram, m, inn, overIdx) {
+  try {
+    await propInit();
+    const rows = overIdx == null
+      ? (await q(`UPDATE props SET status='done' WHERE match_id=$1 AND innings_id=$2 AND status='open' RETURNING *`, [String(m.id), String(inn.id)])).rows
+      : (await q(`UPDATE props SET status='done' WHERE match_id=$1 AND innings_id=$2 AND status='open' AND over_idx=$3 RETURNING *`, [String(m.id), String(inn.id), overIdx])).rows;
+    for (const p of rows) {
+      const ds = (await q(`SELECT runs_scored, is_wicket, batsman_id FROM deliveries WHERE innings_id=$1 AND over_number=$2 ORDER BY ball_number`, [inn.id, p.over_idx])).rows
+        .map((x) => ({ runs: Number(x.runs_scored) || 0, w: x.is_wicket === true || x.is_wicket === 1 || x.is_wicket === 't', bid: String(x.batsman_id) }));
+      const kind = PROP_KINDS.find((x) => x.k === p.kind);
+      const yes = kind ? kind.f(ds, p.subject) : false;
+      await q(`UPDATE props SET result=$2 WHERE id=$1`, [p.id, yes ? 'yes' : 'no']);
+      const bids = (await q(`SELECT b.*, u.username, u.first_name, u.last_name FROM prop_bids b LEFT JOIN users u ON u.telegram_id=b.telegram_id WHERE b.prop_id=$1 ORDER BY b.id`, [p.id])).rows;
+      if (!bids.length) continue;
+      const lines = [];
+      for (const b of bids) {
+        const nm = escapeHtml(shortName({ first_name: b.first_name, last_name: b.last_name, username: b.username, telegram_id: b.telegram_id }, 14));
+        if (b.side === (yes ? 'yes' : 'no')) {
+          const pay = Math.floor(Number(b.amount) * Number(b.odds));
+          await q(`UPDATE wallets SET coins=coins+$2, updated_at=NOW() WHERE telegram_id=$1`, [b.telegram_id, pay]);
+          await q(`UPDATE prop_bids SET payout=$2 WHERE id=$1`, [b.id, pay]);
+          logCoinTx(b.telegram_id, pay, 'bid', 'Over bid won');
+          lines.push(`✅ ${nm} +${fmtCoins(pay - Number(b.amount))} (${Number(b.odds).toFixed(1)}x)`);
+        } else {
+          await q(`UPDATE prop_bids SET payout=0 WHERE id=$1`, [b.id]);
+          lines.push(`❌ ${nm} −${fmtCoins(Number(b.amount))}`);
+        }
+      }
+      const shown = lines.slice(0, 12).join('\n') + (lines.length > 12 ? `\n… +${lines.length - 12} more` : '');
+      await telegram.sendMessage(Number(p.chat_id), `🎯 <b>BID RESULT</b>\n<blockquote>${escapeHtml(p.question)}</blockquote>Answer: <b>${yes ? 'YES' : 'NO'}</b>\n${shown}`, { parse_mode: 'HTML', reply_to_message_id: Number(p.msg_id) }).catch(() => telegram.sendMessage(Number(p.chat_id), `🎯 <b>BID RESULT</b>\nAnswer: <b>${yes ? 'YES' : 'NO'}</b>\n${shown}`, { parse_mode: 'HTML' }).catch(() => {}));
+    }
+  } catch (e) { console.error('resolveProps:', e.message); }
+}
+// match ended / abandoned: give every unsettled bid its stake back
+async function voidProps(telegram, matchId) {
+  try {
+    await propInit();
+    const ps = (await q(`UPDATE props SET status='void' WHERE match_id=$1 AND status='open' RETURNING id, chat_id`, [String(matchId)])).rows;
+    for (const p of ps) {
+      const bs = (await q(`SELECT telegram_id, amount FROM prop_bids WHERE prop_id=$1`, [p.id])).rows;
+      for (const b of bs) { await q(`UPDATE wallets SET coins=coins+$2, updated_at=NOW() WHERE telegram_id=$1`, [b.telegram_id, b.amount]); logCoinTx(b.telegram_id, Number(b.amount), 'bid', 'Over bid refunded'); }
+      await q(`UPDATE prop_bids SET payout=amount WHERE prop_id=$1`, [p.id]);
+      if (bs.length) await telegram.sendMessage(Number(p.chat_id), '🎯 The match ended before the last bid was settled. All stakes were refunded.').catch(() => {});
+    }
+  } catch (e) { console.error('voidProps:', e.message); }
+}
+async function propBidMw(ctx, next) {
+  try {
+    const t = ctx.message && ctx.message.text;
+    const rp = ctx.message && ctx.message.reply_to_message;
+    if (!t || !rp || !ctx.from) return next();
+    const mm = /^\s*(yes|no)\s+(\d{1,7})\s*$/i.exec(t);
+    if (!mm) return next();
+    await propInit();
+    const p = (await q(`SELECT * FROM props WHERE chat_id=$1 AND msg_id=$2`, [Number(ctx.chat.id), Number(rp.message_id)])).rows[0];
+    if (!p) return next();
+    const say = (x) => ctx.reply(x, { reply_to_message_id: ctx.message.message_id }).catch(() => {});
+    if (p.status !== 'open' || new Date(p.closes_at).getTime() < Date.now()) { await say('Bidding for this question is closed.'); return; }
+    const started = Number((await q(`SELECT COUNT(*) c FROM deliveries WHERE innings_id::text=$1 AND over_number=$2`, [p.innings_id, p.over_idx])).rows[0].c);
+    if (started > 0) { await say('Bidding is closed. The over has started.'); return; }
+    const amt = Number(mm[2]), side = mm[1].toLowerCase();
+    if (amt < PROP_MIN || amt > PROP_MAX) { await say(`Your bid must be between ${PROP_MIN} and ${PROP_MAX} coins.`); return; }
+    if ((await q(`SELECT 1 FROM prop_bids WHERE prop_id=$1 AND telegram_id=$2`, [p.id, ctx.from.id])).rows.length) { await say('You have already placed a bid on this question.'); return; }
+    await upsertUser(ctx.from).catch(() => {});
+    await walletOf(ctx.from.id);
+    const pay = await q(`UPDATE wallets SET coins=coins-$2, updated_at=NOW() WHERE telegram_id=$1 AND coins>=$2 RETURNING coins`, [ctx.from.id, amt]);
+    if (!pay.rows.length) { const w = await walletOf(ctx.from.id); await say(`Not enough coins. Your balance: ${fmtCoins(Number(w.coins || 0))}.`); return; }
+    const odds = side === 'yes' ? Number(p.odds_y) : Number(p.odds_n);
+    const ins = await q(`INSERT INTO prop_bids (prop_id, telegram_id, side, amount, odds) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id`, [p.id, ctx.from.id, side, amt, odds]);
+    if (!ins.rows.length) { await q(`UPDATE wallets SET coins=coins+$2 WHERE telegram_id=$1`, [ctx.from.id, amt]); await say('You have already placed a bid on this question.'); return; }
+    logCoinTx(ctx.from.id, -amt, 'bid', 'Over bid placed');
+    await say(`✅ Bid placed: ${side.toUpperCase()} ${fmtCoins(amt)} at ${odds.toFixed(1)}x\nIf you win you get ${fmtCoins(Math.floor(amt * odds))}. Balance: ${fmtCoins(Number(pay.rows[0].coins))}`);
+  } catch (e) { console.error('propBid:', e.message); return next(); }
+}
+
+// ── Strategic timeout: every team gets one 2:30 timeout per innings (captain sends /timeout) ──
+const TIMEOUT_MS = 150 * 1000;
+const timeoutUsed = new Set(); // matchId|innings|team
+const strategicTimeouts = new Map(); // matchId -> { t, endAt, team }
+async function endStrategicTimeout(matchId, auto) {
+  const k = mkey(matchId);
+  const cur = strategicTimeouts.get(k);
+  if (cur) { cur.t.forEach(clearTimeout); strategicTimeouts.delete(k); }
+  const m = await getMatch(matchId);
+  if (!m || m.pause_key !== 'TIMEOUT') return;
+  await q(`UPDATE matches SET paused_at=NULL, pause_key=NULL WHERE id=$1`, [matchId]);
+  touchMatch(matchId);
+  await bot.telegram.sendMessage(Number(m.group_chat_id), `▶️ <b>TIMEOUT OVER</b>\nPlay continues now.`, { parse_mode: 'HTML' }).catch(() => {});
+  await ensureTurnClock(matchId).catch(() => {});
+  await promptMissing(await getMatch(matchId)).catch(() => {});
+}
+bot.command('timeout', async (ctx) => {
+  try {
+    if (!isGroup(ctx)) return ctx.reply('Send /timeout inside the match group.');
+    const m = await getActiveMatch(ctx.chat.id);
+    if (!m || m.mode === 'solo' || !['innings1', 'innings2'].includes(m.status)) return ctx.reply('No live team match in this group.');
+    if (m.paused_at) return ctx.reply(m.pause_key === 'TIMEOUT' ? 'A timeout is already running.' : 'The match is paused.');
+    const p = await getPlayerByTg(m.id, ctx.from.id);
+    const tA = await getTeam(m.id, 'A'), tB = await getTeam(m.id, 'B');
+    const team = tA && Number(tA.captain_id) === ctx.from.id ? 'A' : tB && Number(tB.captain_id) === ctx.from.id ? 'B' : null;
+    if (!team) return ctx.reply('Only a team captain can take a timeout.');
+    const inn = await getInnings(m.id);
+    if (!inn) return;
+    const uk = `${m.id}|${inn.innings_number}|${team}`;
+    if (timeoutUsed.has(uk)) return ctx.reply(`Team ${team} has already used its timeout for this innings.`);
+    timeoutUsed.add(uk);
+    clearTurnClock(m.id);
+    for (const kd of ['bat', 'bowl']) { const pc = pickClocks.get(mkey(m.id) + ':' + kd); if (pc) { pc.t.forEach(clearTimeout); pickClocks.delete(mkey(m.id) + ':' + kd); } }
+    await q(`UPDATE matches SET paused_at=NOW(), pause_key='TIMEOUT' WHERE id=$1`, [m.id]);
+    const k = mkey(m.id), end = Date.now() + TIMEOUT_MS;
+    const warn = (ms, txt) => setTimeout(() => bot.telegram.sendMessage(ctx.chat.id, `⏳ <b>${txt} left in the timeout</b>`, { parse_mode: 'HTML', disable_notification: true }).catch(() => {}), ms);
+    strategicTimeouts.set(k, { t: [warn(TIMEOUT_MS - 60000, '1 minute'), warn(TIMEOUT_MS - 30000, '30 seconds'), setTimeout(() => endStrategicTimeout(m.id, true).catch((e) => console.error('timeout end:', e.message)), TIMEOUT_MS)], endAt: end, team });
+    const tag = (lb) => capTagOfHtml(m, lb);
+    await ctx.reply(`⏸ <b>STRATEGIC TIMEOUT · Team ${team}</b>\nPlay is paused for <b>2:30 minutes</b>.\n\n👑 ${await tag('A')} · 👑 ${await tag('B')}\nUse this time to plan. The match resumes automatically.\n<i>Each team gets one timeout per innings.</i>`, { parse_mode: 'HTML' });
+  } catch (e) { console.error('timeout cmd:', e.message); }
+});
+// /timer - see the running captain timer of the match in this group
+bot.command(['timer', 'timmer'], async (ctx) => {
+  try {
+    if (!isGroup(ctx)) return ctx.reply('Send this inside the match group.');
+    const m = await getActiveMatch(ctx.chat.id);
+    if (!m) return ctx.reply('No match is running in this group.');
+    const k = mkey(m.id), now = Date.now(), lines = [];
+    const fmt = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${s}s`; };
+    const inn = await getInnings(m.id);
+    const st0 = strategicTimeouts.get(k);
+    if (st0 && st0.endAt > now) lines.push(`⏸ <b>Strategic timeout</b> (Team ${st0.team}): ${fmt(st0.endAt - now)} left`);
+    const br = breakClocks.get(k);
+    if (br && br.endAt > now) lines.push(`⏳ <b>Innings break</b>: ${fmt(br.endAt - now)} left\nBatting captain sends openers (/bat 1, /bat 2), bowling captain sends the bowler (/ball 1).`);
+    for (const kind of ['bat', 'bowl']) {
+      const c = pickClocks.get(k + ':' + kind);
+      if (!c || c.endAt <= now || !inn) continue;
+      const team = kind === 'bat' ? inn.batting_team : inn.bowling_team;
+      lines.push(`⏱ 👑 ${await capTagOfHtml(m, team)} — ${kind === 'bat' ? 'new batsman (/bat)' : 'new bowler (/ball)'}: <b>${fmt(c.endAt - now)}</b> left`);
+    }
+    if (!lines.length) return ctx.reply('No timer is running right now.');
+    return ctx.reply('⏱ <b>TIMER</b>\n' + lines.join('\n\n') + '\n\nWarnings come at 60s, 30s and 10s.', { parse_mode: 'HTML' });
+  } catch (e) { console.error('timer cmd:', e.message); }
+});
 // post in the match group and tag both captains and vice captains
 async function tagMatchGc(tg, chatId, t, f) {
   const rows = await tourPlayers(t.id);
@@ -19433,6 +19759,9 @@ bot.command(['helphost', 'hosthelp', 'hosthelp2'], async (ctx) => {
 /matchgc · run inside the match group: finds its match, DMs the link to all players and tags captains and VCs
 /matchgc MPL 1 · same, for a specific match
 /gc 3 MPL · bot asks for the match group link, then sends it to all players
+/settimer 120 6 12 0 · captain pick timer (seconds) and penalty for the 1st, 2nd, 3rd time-up
+/timer · see the running timer in the match group
+/timeout · captain: 2:30 minute strategic timeout (once per innings)
 /venue MPL 3 &lt;group link&gt; · change the group of a match (captains are told)
 /remind MPL 1 · send the reminder now
 /remindgc · use this group for reminders (a link also becomes the button)
