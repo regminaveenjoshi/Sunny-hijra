@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r245-2026-12-10-schedule-gc'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r248-2026-12-11-sched-gcset'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -11920,38 +11920,69 @@ const breakClocks = new Map();
 const BREAK_MS = 5 * 60 * 1000;
 async function armInningsBreak(matchId, first = false) {
   const k = mkey(matchId);
-  ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout);
+  const prev = breakClocks.get(k);
+  if (prev) { prev.stop = true; (prev.t || []).forEach(clearTimeout); }
   const wantStatus = first ? 'innings1' : 'innings2';
   const state = async () => {
     const m = await getMatch(matchId);
     if (!m || m.status !== wantStatus) return null;
     const inn = await getInnings(matchId);
     if (!inn || Number(inn.balls_bowled) > 0) return null;
-    const needBat = !inn.striker_player_id, needBowl = !inn.current_bowler_id;
-    return { m, inn, needBat, needBowl };
+    return { m, inn, needBat: !inn.striker_player_id, needBowl: !inn.current_bowler_id };
   };
   const x0 = await state();
   if (!x0) return;
   const gid = Number(x0.m.group_chat_id);
   const tagBat = await capTagOfHtml(x0.m, x0.inn.batting_team), tagBowl = await capTagOfHtml(x0.m, x0.inn.bowling_team);
-  await bot.telegram.sendMessage(gid, `⏳ <b>${first ? 'INNINGS 1' : 'INNINGS BREAK'} · 5 minutes</b>\n${first ? 'The innings starts' : 'Innings 2 starts'} when both captains are ready.\n\n👑 Batting: ${tagBat} — send your openers: <code>/bat 1</code> and <code>/bat 2</code>\n👑 Bowling: ${tagBowl} — send your bowler: <code>/ball 1</code>\n\n<b>If a captain does not send within 5 minutes, the opponent team gets a free win.</b>`, { parse_mode: 'HTML' }).catch(() => {});
-  const lines = (x) => [x.needBat ? `👑 ${tagBat} — you have not sent your <b>openers</b> yet (<code>/bat 1</code>, <code>/bat 2</code>).` : '', x.needBowl ? `👑 ${tagBowl} — you have not sent your <b>bowler</b> yet (<code>/ball 1</code>).` : ''].filter(Boolean).join('\n');
-  const mk = (ms, final, label) => setTimeout(async () => {
+  const rec = { t: [], stop: false, endAt: 0, phase: 'bat', label: '' };
+  breakClocks.set(k, rec);
+  const send = (txt, quiet) => bot.telegram.sendMessage(gid, txt, { parse_mode: 'HTML', disable_notification: !!quiet }).catch(() => {});
+  const fmtLeft = (s) => (s >= 60 ? `${Math.floor(s / 60)} min${s % 60 ? ' ' + (s % 60) + 's' : ''}` : `${s}s`);
+  // phase 1: the batting captain sends the openers (5 min). phase 2: only then the bowling captain sends the bowler (3 min).
+  const begin = async (phase) => {
+    rec.phase = phase;
+    const ms = phase === 'bat' ? 5 * 60 * 1000 : 3 * 60 * 1000;
+    rec.endAt = Date.now() + ms;
+    rec.total = ms / 1000;
+    rec.sent = new Set();
+    rec.label = phase === 'bat' ? `${first ? 'Innings 1' : 'Innings 2'} start: batting captain` : 'Bowling captain';
+    if (phase === 'bat') await send(`⏳ <b>${first ? 'INNINGS 1' : 'INNINGS BREAK'} · 5 minutes</b>\n${first ? 'The innings starts' : 'Innings 2 starts'} when the openers and the bowler are ready.\n\n🏏 Batting: ${tagBat} — send your openers first: <code>/bat 1</code> and <code>/bat 2</code>\n\n<b>If you do not send within 5 minutes, the opponent team gets a free win.</b>`);
+    else await send(`🎳 <b>Openers are ready.</b>\n👑 ${tagBowl} — send your bowler now: <code>/ball 1</code>\n\n<b>You have 3 minutes. If you do not send, the opponent team gets a free win.</b>`);
+  };
+  await begin('bat');
+  const tick = async () => {
+    if (rec.stop) return;
     try {
       const x = await state();
-      if (!x || (!x.needBat && !x.needBowl)) { ((breakClocks.get(k) || {}).t || []).forEach(clearTimeout); breakClocks.delete(k); return; }
-      if (!final) { await bot.telegram.sendMessage(gid, `⏳ <b>${label} left</b> to send the openers and the bowler\n${lines(x)}\nOtherwise the opponent gets a free win.`, { parse_mode: 'HTML', disable_notification: true }); return; }
-      breakClocks.delete(k);
-      logEv(x.m.id, 'timeout', `START TIME OVER: ${x.needBat ? 'batting captain did not send openers. ' : ''}${x.needBowl ? 'bowling captain did not send the bowler.' : ''}`);
-      const done = await forfeitStartTimeout(x.m, x.inn, x.needBat, x.needBowl);
-      if (!done) {
-        await bot.telegram.sendMessage(gid, `⚠️ <b>WARNING · the 5 minutes are over</b>\n${lines(x)}\nThe match is waiting. Please send it right now.`, { parse_mode: 'HTML' });
-        if (x.needBat) armPickClock(matchId, 'bat').catch(() => {});
-        if (x.needBowl) armPickClock(matchId, 'bowl').catch(() => {});
+      if (!x) { breakClocks.delete(k); return; }
+      if (rec.phase === 'bat' && !x.needBat) {
+        if (!x.needBowl) { breakClocks.delete(k); return; }
+        await begin('bowl');
+      } else if (rec.phase === 'bowl' && !x.needBowl) { breakClocks.delete(k); return; }
+      const need = rec.phase === 'bat' ? x.needBat : x.needBowl;
+      const left = Math.ceil((rec.endAt - Date.now()) / 1000);
+      const tag = rec.phase === 'bat' ? tagBat : tagBowl;
+      const what = rec.phase === 'bat' ? 'openers (<code>/bat 1</code>, <code>/bat 2</code>)' : 'bowler (<code>/ball 1</code>)';
+      if (need && left <= 0) {
+        breakClocks.delete(k);
+        logEv(x.m.id, 'timeout', `START TIME OVER: ${rec.phase === 'bat' ? 'batting captain did not send the openers.' : 'bowling captain did not send the bowler.'}`);
+        const done = await forfeitStartTimeout(x.m, x.inn, rec.phase === 'bat', rec.phase === 'bowl');
+        if (!done) {
+          await send(`⚠️ <b>TIME UP</b>\n👑 ${tag} — send your ${what} right now. The match is waiting.`);
+          if (rec.phase === 'bat') armPickClock(matchId, 'bat').catch(() => {}); else armPickClock(matchId, 'bowl').catch(() => {});
+        }
+        return;
+      }
+      for (const mark of [180, 120, 60, 30, 10]) {
+        if (mark < rec.total && left <= mark && !rec.sent.has(mark)) {
+          rec.sent.add(mark);
+          if (left > mark - 8) await send(`⚠️ <b>${fmtLeft(mark)} left!</b>\n👑 ${tag} — send your ${what}.\nOtherwise the opponent team gets a free win.`, mark > 30);
+        }
       }
     } catch (e) { console.error('break clock:', e.message); }
-  }, ms);
-  breakClocks.set(k, { t: [mk(BREAK_MS - 120000, false, '2 minutes'), mk(BREAK_MS - 60000, false, '1 minute'), mk(BREAK_MS, true, '')], endAt: Date.now() + BREAK_MS });
+    rec.t = [setTimeout(tick, 3000)];
+  };
+  rec.t = [setTimeout(tick, 3000)];
 }
 
 // 5 minutes are over and a captain still has not sent the openers / bowler: the opponent gets a free win (tournament matches).
@@ -12013,7 +12044,11 @@ async function armPickClock(matchId, kind, epi = 0) {
   const tourM = await isTourMatch(matchId).catch(() => false);
   const cfg = tourM ? await tourPickCfg(matchId) : null;
   const missN = pickMiss.get(k + kind) || 0;
-  const base = cfg ? cfg.secs : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, missN - 1));
+  let base = cfg ? cfg.secs : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, missN - 1));
+  // from the 3rd wicket onwards the new batsman gets 180 seconds
+  if (kind === 'bat') {
+    try { const i0 = await getInnings(matchId); if (i0 && Number(i0.total_wickets) >= 3) base = 180; } catch (_) {}
+  }
   const missing = async () => {
     const m = await getMatch(matchId);
     if (!m || !['innings1', 'innings2'].includes(m.status)) return null;
@@ -12050,7 +12085,7 @@ async function armPickClock(matchId, kind, epi = 0) {
       }
       if (pen) await applyTeamPenalty(x.m, team, 'timeout', amt);
       logEv(x.m.id, 'timeout', `CAPTAIN TIMEOUT: Team ${team} captain did not choose the ${kind === 'bat' ? 'new batsman' : 'new bowler'} within ${base}s. ${pen ? 'Penalty -' + amt + ' runs.' : cfg ? 'No penalty (free time-up).' : 'First warning, no penalty.'} (time-up ${n})`);
-      const nextBase = cfg ? base : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, n - 1));
+      const nextBase = (cfg || (kind === 'bat' && base === 180)) ? base : Math.max(30, PICK_SECONDS[kind] - 10 * Math.max(0, n - 1));
       const nextPen = cfg ? (cfg.pen[n] || 0) : TURN_PENALTY;
       const again = cfg ? epi + 1 < 3 : n < PICK_MAX_MISS;
       await bot.telegram.sendMessage(gid,
@@ -17293,11 +17328,12 @@ async function scheduleLines(t) {
     const again = seen.has(key); seen.add(key);
     const stg = f.stage && f.stage !== 'league' ? ` ${escapeHtml(KO_STAGES[f.stage] || f.stage)}` : (again ? ' 🔁 Round 2' : (f.grp ? ` ${escapeHtml(f.grp)}` : ''));
     let gcLine = '';
-    const gm = gcOf.get(f.id);
-    if (gm) {
-      const gi = await infoOf(gm);
+    const gm = gcOf.get(f.id) || (f.gc_chat ? { group_chat_id: f.gc_chat, group_title: '' } : null);
+    if (gm || f.gc_link) {
+      const gi = gm ? await infoOf(gm) : { title: '', link: '' };
+      const link = f.gc_link && f.status !== 'done' ? f.gc_link : (gi.link || f.gc_link || '');
       const nm = gi.title ? escapeHtml(gi.title) : 'Match group';
-      gcLine = `\n\n📍 <b>Group:</b> ${gi.link ? `<a href="${escapeHtml(gi.link)}">${nm}</a>` : nm}`;
+      gcLine = `\n\n📍 <b>Group:</b> ${link ? `<a href="${escapeHtml(link)}">${nm}</a>` : nm}`;
     }
     const when = [f.pdate ? `📅 ${escapeHtml(f.pdate)}` : '', f.start_at && f.status !== 'done' ? `⏰ ${escapeHtml(fmtIst(f.start_at))}` : '', res.trim()].filter(Boolean).join('  ·  ');
     lines.push(`🏟 <b>MATCH #${f.no}</b>${stg}\n<blockquote>${escapeHtml(capName(caps, f.t1))}  ⚔  ${escapeHtml(capName(caps, f.t2))}</blockquote>${when ? when : ''}${gcLine}`);
@@ -19750,7 +19786,7 @@ bot.command(['timer', 'timmer'], async (ctx) => {
     const st0 = strategicTimeouts.get(k);
     if (st0 && st0.endAt > now) lines.push(`⏸ <b>Strategic timeout</b> (Team ${st0.team}): ${fmt(st0.endAt - now)} left`);
     const br = breakClocks.get(k);
-    if (br && br.endAt > now) lines.push(`⏳ <b>Innings break</b>: ${fmt(br.endAt - now)} left\nBatting captain sends openers (/bat 1, /bat 2), bowling captain sends the bowler (/ball 1).`);
+    if (br && br.endAt > now) lines.push(`⏳ <b>${br.phase === 'bat' ? 'Openers' : 'Bowler'}</b> (${br.label}): ${fmt(br.endAt - now)} left\n${br.phase === 'bat' ? 'The batting captain sends the openers: /bat 1, /bat 2.' : 'The bowling captain sends the bowler: /ball 1.'} If not, the opponent gets a free win.`);
     for (const kind of ['bat', 'bowl']) {
       const c = pickClocks.get(k + ':' + kind);
       if (!c || c.endAt <= now || !inn) continue;
