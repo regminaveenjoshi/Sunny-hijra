@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r250-2026-12-13-nostart-timer'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r251-2026-12-14-addruns-fix'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -6690,29 +6690,15 @@ async function impactOutCandidates(m, L, playing) {
 // a copy of his row (team label X, hidden from both teams) keeps his name and takes over his batting / bowling records
 async function impactSwapRow(matchId, outP, inP) {
   try {
-    const used = (await q(
-      `SELECT 1 FROM batting_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM bowling_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM deliveries WHERE bowler_id=$1 OR batsman_id=$1 LIMIT 1`, [outP.id])).rows.length;
-    if (used) {
-      const cols = (await q(`SELECT column_name FROM information_schema.columns WHERE table_name='match_players' AND table_schema=current_schema() AND column_name <> 'id'`)).rows.map((r) => `"${r.column_name}"`);
-      // the old player keeps his own telegram id on a hidden copy (team X) so his runs / wickets stay on his name.
-      // The live row moves to a temporary id first, so a unique (match, player) key can never block the copy.
-      const realTg = outP.telegram_id;
-      const tmpTg = -Math.floor(1e9 + Math.random() * 8e9);
-      await q(`UPDATE match_players SET telegram_id=$2 WHERE id=$1`, [outP.id, tmpTg]);
-      const sel = cols.map((c) => (c === '"team_label"' ? `'X'` : c === '"telegram_id"' ? `$2::bigint` : c)).join(', ');
-      const g = await q(`INSERT INTO match_players (${cols.join(', ')}) SELECT ${sel} FROM match_players WHERE id=$1 RETURNING id`, [outP.id, realTg]);
-      const gid = g.rows[0] && g.rows[0].id;
-      if (gid) {
-        const fks = (await q(
-          `SELECT c.conrelid::regclass::text AS tbl, a.attname AS col FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum = ANY(c.conkey)
-            WHERE c.contype='f' AND c.confrelid='match_players'::regclass`)).rows;
-        for (const r of fks) {
-          if (/^"?(innings|match_players|pending_balls)"?$/.test(r.tbl)) continue;
-          await q(`UPDATE ${r.tbl} SET "${r.col}"=$2 WHERE "${r.col}"=$1`, [outP.id, gid]).catch((e) => console.error('impact repoint', r.tbl, e.message));
-        }
-      }
+    // whatever the old player already batted or bowled stays on his name (stats corrections), and is taken off the new player
+    await ensureAdjTable();
+    const b = (await q(`SELECT COALESCE(SUM(runs),0)::int AS runs, COALESCE(SUM(balls_faced),0)::int AS balls, COALESCE(SUM(fours),0)::int AS fours, COALESCE(SUM(sixes),0)::int AS sixes FROM batting_stats WHERE player_id=$1`, [outP.id])).rows[0];
+    const w = (await q(`SELECT COALESCE(SUM(wickets),0)::int AS wkts, COALESCE(SUM(runs_conceded),0)::int AS conceded, COALESCE(SUM(balls_bowled),0)::int AS bb FROM bowling_stats WHERE player_id=$1`, [outP.id])).rows[0];
+    if (b.runs || b.balls || b.fours || b.sixes || w.wkts || w.conceded || w.bb) {
+      await q(`INSERT INTO stat_adj (match_id, telegram_id, runs, balls, fours, sixes, wkts, conceded, bowl_balls, note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'impact: old player')`, [String(matchId), outP.telegram_id, b.runs, b.balls, b.fours, b.sixes, w.wkts, w.conceded, w.bb]);
+      await q(`INSERT INTO stat_adj (match_id, telegram_id, runs, balls, fours, sixes, wkts, conceded, bowl_balls, note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'impact: new player')`, [String(matchId), inP.telegram_id, -b.runs, -b.balls, -b.fours, -b.sixes, -w.wkts, -w.conceded, -w.bb]);
     }
-  } catch (e) { console.error('impact ghost:', e.message); }
+  } catch (e) { console.error('impact stats:', e.message); }
   await q(`UPDATE match_players SET telegram_id=$2, username=$3, first_name=$4, last_name=NULL WHERE id=$1`, [outP.id, inP.telegram_id, inP.username || null, inP.name || null]);
 }
 async function impactPanel(ctx, m, f, L) {
@@ -18537,35 +18523,12 @@ bot.command(['addruns', 'addrun'], async (ctx) => {
     const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2`, [t.id, no])).rows[0];
     if (!f || !f.match_id) return ctx.reply(`Match #${no} has no saved match yet. Play it first, then add the runs.`, trep(ctx));
     const mid = f.match_id;
-    const { rows: mps } = await q(`SELECT * FROM match_players WHERE match_id::text=$1::text`, [String(mid)]);
     const tgid = Number(who.id);
-    let pl = mps.find((r) => Number(r.telegram_id) === tgid && r.team_label !== 'X') || mps.find((r) => Number(r.telegram_id) === tgid);
-    const { rows: inns } = await q(`SELECT * FROM innings WHERE match_id::text=$1::text ORDER BY innings_number`, [String(mid)]);
-    if (!inns.length) return ctx.reply('That match has no innings saved.', trep(ctx));
-    let label = pl && pl.team_label !== 'X' ? pl.team_label : null;
-    if (!label) {
-      const teams = await teamSets(t.id);
-      const lab = labelsFor(mps, teams.get(Number(f.t1)), teams.get(Number(f.t2)));
-      const s1 = teams.get(Number(f.t1)), s2 = teams.get(Number(f.t2));
-      if (lab && s1 && s1.has(tgid)) label = lab.t1; else if (lab && s2 && s2.has(tgid)) label = lab.t2;
-    }
-    if (!pl) {
-      const ins = await q(`INSERT INTO match_players (match_id, telegram_id, team_label, roster_position, username, first_name, last_name, is_captain) VALUES ($1,$2,'X',99,NULL,$3,NULL,FALSE) RETURNING *`, [mid, tgid, null]);
-      pl = ins.rows[0];
-    }
-    const rowsBs = (await q(`SELECT bs.*, i.innings_number, i.batting_team FROM batting_stats bs JOIN innings i ON i.id=bs.innings_id WHERE bs.player_id IN (SELECT id FROM match_players WHERE match_id::text=$1::text AND telegram_id=$2)`, [String(mid), tgid])).rows;
-    let done;
-    if (rowsBs.length) {
-      const r0 = rowsBs[0];
-      await q(`UPDATE batting_stats SET runs=runs+$3, balls_faced=balls_faced+$4 WHERE innings_id=$1 AND player_id=$2`, [r0.innings_id, r0.player_id, runs, balls]);
-      done = `added to his existing innings (${Number(r0.runs) + runs} runs now)`;
-    } else {
-      const inn = inns.find((i) => i.batting_team === label) || inns[0];
-      await q(`INSERT INTO batting_stats (innings_id, player_id, runs, balls_faced) VALUES ($1,$2,$3,$4) ON CONFLICT (innings_id, player_id) DO UPDATE SET runs=batting_stats.runs+$3, balls_faced=batting_stats.balls_faced+$4`, [inn.id, pl.id, runs, balls]);
-      done = `saved as a new innings for him in innings ${inn.innings_number}`;
-    }
+    await ensureAdjTable();
+    await q(`INSERT INTO stat_adj (match_id, telegram_id, runs, balls, note) VALUES ($1,$2,$3,$4,'host: /addruns')`, [String(mid), tgid, runs, balls]);
+    const done = 'saved';
     logEv(mid, 'added', `RUNS ADDED by the host: ${runs} runs${balls ? ' off ' + balls + ' balls' : ''} to player ${tgid} (stats only).`);
-    return ctx.reply(`✅ <b>Runs added</b>\n<blockquote>Match #${no}: +${runs} runs${balls ? ` (${balls} balls)` : ''}</blockquote>${done}. Tournament stats now include it. The team score was not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
+    return ctx.reply(`✅ <b>Runs added</b>\n<blockquote>Match #${no}: +${runs} runs${balls ? ` (${balls} balls)` : ''}</blockquote>${done}. Tournament stats (orange cap, MVP, highest score) now include it. The match scoreboard and the team score are not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
   } catch (e) { console.error('addruns:', e.message); return ctx.reply('Could not add the runs: ' + e.message.slice(0, 120)); }
 });
 // /unwin <match no>: undo a free win given by mistake (the fixture goes back to pending)
@@ -18676,6 +18639,13 @@ bot.command(['points', 'ptable', 'standings'], async (ctx) => {
   tb.forEach((r, i) => { s += `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>${r.dq ? ' · 🚫 DISQUALIFIED' : ''}\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b> · NRR ${fmtNrr(r.nrr)}</blockquote>`; });
   return ctx.reply(s, trep(ctx));
 });
+let adjReady = false;
+async function ensureAdjTable() {
+  if (adjReady) return;
+  await q(`CREATE TABLE IF NOT EXISTS stat_adj (id BIGSERIAL PRIMARY KEY, match_id TEXT NOT NULL, telegram_id BIGINT NOT NULL, runs INT NOT NULL DEFAULT 0, balls INT NOT NULL DEFAULT 0, fours INT NOT NULL DEFAULT 0, sixes INT NOT NULL DEFAULT 0, wkts INT NOT NULL DEFAULT 0, conceded INT NOT NULL DEFAULT 0, bowl_balls INT NOT NULL DEFAULT 0, note TEXT, at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+  await q(`CREATE INDEX IF NOT EXISTS stat_adj_mid ON stat_adj (match_id)`).catch(() => {});
+  adjReady = true;
+}
 async function tourStats(t) {
   const ids = (await q(`SELECT match_id FROM tour_fixtures WHERE tid=$1 AND status='done' AND match_id IS NOT NULL`, [t.id])).rows.map((r) => String(r.match_id));
   if (!ids.length) return [];
@@ -18688,6 +18658,17 @@ async function tourStats(t) {
   bat.forEach((r) => { const x = get(r.id); x.runs = Number(r.runs); x.hs = Number(r.hs || 0); x.fours = Number(r.fours || 0); x.sixes = Number(r.sixes || 0); });
   bbr.forEach((r) => { const x = get(r.id), w = Number(r.w || 0), c = Number(r.r || 0); if (w > x.bw || (w === x.bw && c < x.br) || (!x.bw && !x.br)) { x.bw = w; x.br = c; } });
   bwl.forEach((r) => { get(r.id).wkts = Number(r.wkts); });
+  // manual runs (/addruns) and Impact swaps: stat corrections that live outside the scoreboard
+  try {
+    await ensureAdjTable();
+    const adj = (await q(`SELECT telegram_id, runs, fours, sixes, wkts, conceded FROM stat_adj WHERE match_id = ANY($1::text[]) AND telegram_id>0`, [ids])).rows;
+    for (const a of adj) {
+      const x = get(a.telegram_id);
+      x.runs = Math.max(0, x.runs + Number(a.runs)); x.fours = Math.max(0, x.fours + Number(a.fours)); x.sixes = Math.max(0, x.sixes + Number(a.sixes)); x.wkts = Math.max(0, x.wkts + Number(a.wkts));
+      if (Number(a.runs) > 0) x.hs = Math.max(x.hs, Number(a.runs));
+      if (Number(a.wkts) > 0 && (Number(a.wkts) > x.bw || (Number(a.wkts) === x.bw && Number(a.conceded) < x.br))) { x.bw = Number(a.wkts); x.br = Number(a.conceded); }
+    }
+  } catch (e) { console.error('stat_adj:', e.message); }
   return [...m.values()].map((x) => ({ ...x, mvp: x.runs + x.wkts * 25 }));
 }
 // tournaments this person is part of (player, captain, VC, host or manager)
