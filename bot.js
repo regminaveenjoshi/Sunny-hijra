@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r249-2026-12-12-sched-modes'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r250-2026-12-13-nostart-timer'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -6221,7 +6221,6 @@ bot.action(/^ov:(.+):(\d+)$/, async (ctx) => {
     askRainMode(ctx.telegram, groupId, mm).catch((e) => console.error('rain ask:', e.message));
     await botTeamAssist(m.id);
     await ensureTurnClock(m.id);
-    isTourMatch(m.id).then((yes) => { if (yes) return armInningsBreak(m.id, true); }).catch((e) => console.error('start clock:', e.message));
   } catch (e) {
     console.error(e);
     await ctx.answerCbQuery(String(e.message).slice(0, 150), { show_alert: true }).catch(() => {});
@@ -6695,8 +6694,13 @@ async function impactSwapRow(matchId, outP, inP) {
       `SELECT 1 FROM batting_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM bowling_stats WHERE player_id=$1 UNION ALL SELECT 1 FROM deliveries WHERE bowler_id=$1 OR batsman_id=$1 LIMIT 1`, [outP.id])).rows.length;
     if (used) {
       const cols = (await q(`SELECT column_name FROM information_schema.columns WHERE table_name='match_players' AND table_schema=current_schema() AND column_name <> 'id'`)).rows.map((r) => `"${r.column_name}"`);
-      const sel = cols.map((c) => (c === '"team_label"' ? `'X'` : c)).join(', ');
-      const g = await q(`INSERT INTO match_players (${cols.join(', ')}) SELECT ${sel} FROM match_players WHERE id=$1 RETURNING id`, [outP.id]);
+      // the old player keeps his own telegram id on a hidden copy (team X) so his runs / wickets stay on his name.
+      // The live row moves to a temporary id first, so a unique (match, player) key can never block the copy.
+      const realTg = outP.telegram_id;
+      const tmpTg = -Math.floor(1e9 + Math.random() * 8e9);
+      await q(`UPDATE match_players SET telegram_id=$2 WHERE id=$1`, [outP.id, tmpTg]);
+      const sel = cols.map((c) => (c === '"team_label"' ? `'X'` : c === '"telegram_id"' ? `$2::bigint` : c)).join(', ');
+      const g = await q(`INSERT INTO match_players (${cols.join(', ')}) SELECT ${sel} FROM match_players WHERE id=$1 RETURNING id`, [outP.id, realTg]);
       const gid = g.rows[0] && g.rows[0].id;
       if (gid) {
         const fks = (await q(
@@ -8531,7 +8535,6 @@ async function progressAfterBall(telegram, m0, inn2, isWicket) {
 
       await telegram.sendMessage(groupId, mid, { parse_mode: 'Markdown' });
       await sendLong(telegram, groupId, await fullScorecard(m.id));
-      isTourMatch(m.id).then((yes) => { if (yes) return armInningsBreak(m.id); }).catch((e) => console.error('innings break:', e.message));
     } else {
       matchFinished = true;
       await finishTeam(telegram, groupId, m, inn2);
@@ -14061,8 +14064,13 @@ async function matchLogCmd(ctx) {
     let t = `MATCH LOG (${m.status})\n`;
     for (const i of inns) t += `Innings ${i.innings_number}: Team ${i.batting_team} ${i.total_runs}/${i.total_wickets} (${oversStr(i.balls_bowled)} ov)\n`;
     t += '\nEVENTS\n';
-    if (!evs.length) t += 'No timeouts, joins, removals or substitutes were recorded for this match.';
+    if (!evs.length) t += 'No timeouts, joins, removals, penalties or substitutes were recorded for this match.';
     for (const e of evs) t += `\n[Innings ${e.innings_no || '-'} · over ${e.ov || '-'}] ${e.text}\n`;
+    try {
+      await ensurePenTable();
+      const { rows: pens } = await q(`SELECT team, delta, reason, kind FROM match_penalties WHERE match_id=$1 ORDER BY 1`, [String(m.id)]);
+      if (pens.length) { t += '\nPENALTIES AND RUN CHANGES\n'; for (const p of pens) t += `Team ${p.team}: ${p.delta > 0 ? '+' : ''}${p.delta} runs (${p.reason || p.kind})\n`; }
+    } catch (_) {}
     return sendLong(ctx.telegram, ctx.chat.id, t, {});
   } catch (e) { console.error('matchlog:', e.message); }
 }
@@ -17258,7 +17266,7 @@ bot.command(['auchelp', 'auctionhelp', 'auchelp_cmds'], (ctx) => ctx.reply(
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 bot.command(['tourhelp', 'tournamenthelp'], (ctx) => ctx.reply(
-  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
+  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/addruns &lt;match no&gt; &lt;runs&gt; [balls] — add runs to a player stats (reply to the player, host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 // ── schedule, results, points ──
@@ -18511,6 +18519,54 @@ bot.command(['noresult', 'nr', 'tiepoint', 'sharepoints'], async (ctx) => {
   for (const c of tourChats(t)) await tSay(bot.telegram, c, text);
   for (const id of [Number(f.t1), Number(f.t2)]) await tSay(bot.telegram, id, text);
   if (!tourChats(t).includes(Number(ctx.chat.id))) await tSay(bot.telegram, ctx.chat.id, text);
+});
+
+// /addruns <match no> <runs> [balls] (reply to the player, or @username / id): host adds runs to a player's stats of a finished match
+bot.command(['addruns', 'addrun'], async (ctx) => {
+  try {
+    const tg = await tourTarget(ctx);
+    if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
+    const { t } = tg;
+    if (!isTourMgr(t, ctx.from.id)) return ctx.reply('Only the host or a manager can add runs.', trep(ctx));
+    const usage = 'Usage: reply to the player (or send @username / id) with\n/addruns <match no> <runs> [balls]\nExample: /addruns 12 34 21\nThis adds 34 runs (off 21 balls) to the player\'s stats in match #12. The team score is not changed.';
+    const who = await resolveOwnerTarget(ctx);
+    if (!who) return ctx.reply(usage, trep(ctx));
+    const nums = (String(who.rest || '').match(/\d+/g) || []).map(Number);
+    if (nums.length < 2 || !nums[0] || nums[1] > 400) return ctx.reply(usage, trep(ctx));
+    const [no, runs, balls = 0] = nums;
+    const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2`, [t.id, no])).rows[0];
+    if (!f || !f.match_id) return ctx.reply(`Match #${no} has no saved match yet. Play it first, then add the runs.`, trep(ctx));
+    const mid = f.match_id;
+    const { rows: mps } = await q(`SELECT * FROM match_players WHERE match_id::text=$1::text`, [String(mid)]);
+    const tgid = Number(who.id);
+    let pl = mps.find((r) => Number(r.telegram_id) === tgid && r.team_label !== 'X') || mps.find((r) => Number(r.telegram_id) === tgid);
+    const { rows: inns } = await q(`SELECT * FROM innings WHERE match_id::text=$1::text ORDER BY innings_number`, [String(mid)]);
+    if (!inns.length) return ctx.reply('That match has no innings saved.', trep(ctx));
+    let label = pl && pl.team_label !== 'X' ? pl.team_label : null;
+    if (!label) {
+      const teams = await teamSets(t.id);
+      const lab = labelsFor(mps, teams.get(Number(f.t1)), teams.get(Number(f.t2)));
+      const s1 = teams.get(Number(f.t1)), s2 = teams.get(Number(f.t2));
+      if (lab && s1 && s1.has(tgid)) label = lab.t1; else if (lab && s2 && s2.has(tgid)) label = lab.t2;
+    }
+    if (!pl) {
+      const ins = await q(`INSERT INTO match_players (match_id, telegram_id, team_label, roster_position, username, first_name, last_name, is_captain) VALUES ($1,$2,'X',99,NULL,$3,NULL,FALSE) RETURNING *`, [mid, tgid, null]);
+      pl = ins.rows[0];
+    }
+    const rowsBs = (await q(`SELECT bs.*, i.innings_number, i.batting_team FROM batting_stats bs JOIN innings i ON i.id=bs.innings_id WHERE bs.player_id IN (SELECT id FROM match_players WHERE match_id::text=$1::text AND telegram_id=$2)`, [String(mid), tgid])).rows;
+    let done;
+    if (rowsBs.length) {
+      const r0 = rowsBs[0];
+      await q(`UPDATE batting_stats SET runs=runs+$3, balls_faced=balls_faced+$4 WHERE innings_id=$1 AND player_id=$2`, [r0.innings_id, r0.player_id, runs, balls]);
+      done = `added to his existing innings (${Number(r0.runs) + runs} runs now)`;
+    } else {
+      const inn = inns.find((i) => i.batting_team === label) || inns[0];
+      await q(`INSERT INTO batting_stats (innings_id, player_id, runs, balls_faced) VALUES ($1,$2,$3,$4) ON CONFLICT (innings_id, player_id) DO UPDATE SET runs=batting_stats.runs+$3, balls_faced=batting_stats.balls_faced+$4`, [inn.id, pl.id, runs, balls]);
+      done = `saved as a new innings for him in innings ${inn.innings_number}`;
+    }
+    logEv(mid, 'added', `RUNS ADDED by the host: ${runs} runs${balls ? ' off ' + balls + ' balls' : ''} to player ${tgid} (stats only).`);
+    return ctx.reply(`✅ <b>Runs added</b>\n<blockquote>Match #${no}: +${runs} runs${balls ? ` (${balls} balls)` : ''}</blockquote>${done}. Tournament stats now include it. The team score was not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
+  } catch (e) { console.error('addruns:', e.message); return ctx.reply('Could not add the runs: ' + e.message.slice(0, 120)); }
 });
 // /unwin <match no>: undo a free win given by mistake (the fixture goes back to pending)
 bot.command(['unwin', 'undowin', 'removewin'], async (ctx) => {
