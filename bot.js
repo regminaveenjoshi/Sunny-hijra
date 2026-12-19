@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r251-2026-12-14-addruns-fix'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r253-2026-12-19-super7-points'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -1360,7 +1360,7 @@ async function renderSummaryPoster(d) {
   return sharp(path.join(ASSET_DIR, L.file)).composite(layers).jpeg({ quality: 92 }).toBuffer();
 }
 
-const STAGE_LABEL = { league: 'LEAGUE', s12: 'SUPER 12', s6: 'SUPER 6', q1: 'QUALIFIER 1', elim: 'ELIMINATOR', q2: 'QUALIFIER 2', sf: 'SEMI FINAL', final: 'FINAL' };
+const STAGE_LABEL = { league: 'LEAGUE', s12: 'SUPER 12', s11: 'SUPER 11', s7: 'SUPER 7', s6: 'SUPER 6', q1: 'QUALIFIER 1', elim: 'ELIMINATOR', q2: 'QUALIFIER 2', sf: 'SEMI FINAL', final: 'FINAL' };
 async function sendTourSummaryPoster(telegram, groupId, m, aw, winner) {
   const f = (await q(`SELECT * FROM tour_fixtures WHERE match_id=$1 LIMIT 1`, [m.id])).rows[0];
   if (!f) return; // only tournament matches get the summary
@@ -18355,8 +18355,9 @@ bot.action(/^lt:(\d+)(?::([a-z])(\d*))?$/, async (ctx) => {
     let text;
     if (k === 's') { text = await scheduleText(t); if (text.length > 3800) text = text.slice(0, text.lastIndexOf('\n\n', 3700)) + '\n\n<i>List is long. Send /schedule all to see every match.</i>'; }
     else if (k === 'p') {
-      const tb = await pointsTable(t);
-      text = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}\n<i>Win = 2 points · tie = 1 point · ranked by points, then NRR, then head-to-head</i>\n\n` + (tb.length ? tb.map((r, i) => `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b></blockquote>`).join('') : 'No teams yet.');
+      const ls = await latestStage(t);
+      const tb = ls ? await stageTable(t, ls.key) : await pointsTable(t);
+      text = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}${ls ? ' · ' + ls.name : ''}\n<i>Win = 2 points · tie = 1 point · ranked by points, then NRR, then head-to-head</i>\n\n` + (tb.length ? tb.map((r, i) => `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b></blockquote>`).join('') : 'No teams yet.');
     } else if (k === 'l') {
       const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
       const rows = (await q(`SELECT f.no, f.t1, f.t2, m.status FROM tour_fixtures f JOIN matches m ON m.id::text=f.match_id WHERE f.tid=$1 AND m.status IN ('captains','toss','innings1','innings2') ORDER BY f.no`, [t.id]).catch(() => ({ rows: [] }))).rows;
@@ -18613,6 +18614,12 @@ async function rankTable(t, tb, fxRows) {
   return tb.sort((x, y) => (x.dq ? 1 : 0) - (y.dq ? 1 : 0) || y.pts - x.pts || y.nrr - x.nrr || h2h(y, x) - 0 || y.w - x.w || x.p - y.p);
 }
 const fmtNrr = (n) => (n > 0 ? '+' : '') + Number(n || 0).toFixed(3);
+// the newest stage that has matches (Super 7 > Super 6 > Super 12 / Super 11), or null while the league is still on
+async function latestStage(t) {
+  const have = new Set((await q(`SELECT DISTINCT stage FROM tour_fixtures WHERE tid=$1 AND stage IS NOT NULL`, [t.id])).rows.map((r) => r.stage));
+  const s = ['s7', 's6', 's12', 's11'].find((x) => have.has(x));
+  return s ? { key: s, name: KO_STAGES[s] } : null;
+}
 async function pointsTable(t) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain');
   const fx = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND status='done'`, [t.id])).rows;
@@ -18631,10 +18638,16 @@ bot.command(['points', 'ptable', 'standings'], async (ctx) => {
   if (!t) { const r = await tourOrMine(ctx, 'p', 'POINTS TABLE'); if (r === null) return; if (!r) return ltPick(ctx, 'p', 'POINTS TABLE'); t = r; }
   const arg = cmdArgs(ctx).toLowerCase().trim();
   let tb, label = '';
-  if (/^(super12|s12)$/.test(arg)) { tb = await stageTable(t, 's12'); label = ' · Super 12'; }
+  if (/^(super11|s11)$/.test(arg)) { tb = await stageTable(t, 's11'); label = ' · Super 11'; }
+  else if (/^(super12|s12)$/.test(arg)) { tb = await stageTable(t, 's12'); label = ' · Super 12'; }
   else if (/^(super6|s6)$/.test(arg)) { tb = await stageTable(t, 's6'); label = ' · Super 6'; }
   else if (/^[a-h]$/.test(arg)) { tb = await stageTable(t, 'league', arg.toUpperCase()); label = ' · Group ' + arg.toUpperCase(); }
-  else tb = await pointsTable(t);
+  else if (/^(super7|s7)$/.test(arg)) { tb = await stageTable(t, 's7'); label = ' · Super 7'; }
+  else if (arg === 'league') { tb = await pointsTable(t); label = ' · League'; }
+  else {
+    const ls = await latestStage(t);
+    if (ls) { tb = await stageTable(t, ls.key); label = ' · ' + ls.name; } else tb = await pointsTable(t);
+  }
   let s = `📊 <b>POINTS TABLE</b> · ${escapeHtml(t.name)}${label}\n<i>Win = 2 points · tie = 1 point</i>\n\n`;
   tb.forEach((r, i) => { s += `<blockquote>${i + 1}. <b>${escapeHtml(r.name)}</b>${r.dq ? ' · 🚫 DISQUALIFIED' : ''}\nP ${r.p} · W ${r.w} · L ${r.l} · T ${r.t} · <b>${r.pts} pts</b> · NRR ${fmtNrr(r.nrr)}</blockquote>`; });
   return ctx.reply(s, trep(ctx));
@@ -18883,7 +18896,7 @@ async function initR90() {
   await q(`ALTER TABLE tour_fixtures ADD COLUMN IF NOT EXISTS grp TEXT`);
   await q(`ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS plan TEXT`);
 }
-const KO_STAGES = { r32: 'Round of 32', r16: 'Round of 16', qf: 'Quarter-final', sf: 'Semi-final', final: 'Final', s12: 'Super 12', s6: 'Super 6', q1: 'Qualifier 1', elim: 'Eliminator', q2: 'Qualifier 2' };
+const KO_STAGES = { r32: 'Round of 32', r16: 'Round of 16', qf: 'Quarter-final', sf: 'Semi-final', final: 'Final', s12: 'Super 12', s11: 'Super 11', s7: 'Super 7', s6: 'Super 6', q1: 'Qualifier 1', elim: 'Eliminator', q2: 'Qualifier 2' };
 const grpLetter = (i) => String.fromCharCode(65 + i);
 async function assignGroups(t, n) {
   const caps = (await tourPlayers(t.id)).filter((r) => r.role === 'captain').sort((a, b) => (a.team_no || 99) - (b.team_no || 99));
@@ -18903,10 +18916,10 @@ const fmtLine = (t, caps) => {
     Object.keys(by).sort().map((g) => `<b>Group ${g}:</b> ${by[g].map((c) => c.team_no + '. ' + escapeHtml(tm(c))).join(', ')}`).join('\n');
 };
 // ── tournament format: groups (A, B ...) -> Super 12 -> Super 6 -> Qualifier 1 / Eliminator / Qualifier 2 / Final ──
-const PLAN_RANK = { s12: 1, s6: 2, sf: 3, playoff: 3 };
-const PLAN_ALIAS = { super12: 's12', s12: 's12', super6: 's6', s6: 's6', playoff: 'playoff', playoffs: 'playoff', ipl: 'playoff', semis: 'sf', semi: 'sf', sf: 'sf' };
-const PLAN_PRESET = { ipl: ['playoff'], playoff: ['playoff'], super6: ['s6', 'playoff'], super12: ['s12', 's6', 'playoff'], semis: ['sf'] };
-const PLAN_NAME = { s12: 'Super 12', s6: 'Super 6', playoff: 'Qualifier 1 + Eliminator, Qualifier 2, Final', sf: 'Semi-finals, Final' };
+const PLAN_RANK = { s12: 1, s11: 1, s6: 2, s7: 2, sf: 3, playoff: 3 };
+const PLAN_ALIAS = { super7: 's7', s7: 's7', super11: 's11', s11: 's11', super12: 's12', s12: 's12', super6: 's6', s6: 's6', playoff: 'playoff', playoffs: 'playoff', ipl: 'playoff', semis: 'sf', semi: 'sf', sf: 'sf' };
+const PLAN_PRESET = { super7: ['s7', 'playoff'], super11: ['s11', 's7', 'playoff'], ipl: ['playoff'], playoff: ['playoff'], super6: ['s6', 'playoff'], super12: ['s12', 's6', 'playoff'], semis: ['sf'] };
+const PLAN_NAME = { s7: 'Super 7', s11: 'Super 11', s12: 'Super 12', s6: 'Super 6', playoff: 'Qualifier 1 + Eliminator, Qualifier 2, Final', sf: 'Semi-finals, Final' };
 const planText = (t) => { const p = String(t.plan || '').split(',').filter(Boolean); return p.length ? ['Group / League', ...p.map((x) => PLAN_NAME[x] || x)].join('  ->  ') : 'not set'; };
 async function placeGroup(ctx, t, letter, keys) {
   const done = [];
@@ -18927,7 +18940,7 @@ bot.command(['tformat', 'tgroups', 'format', 'formate'], async (ctx) => {
   if (!a.length) {
     return ctx.reply(`<b>TOURNAMENT FORMAT</b>\n${fmtLine(t, caps)}\n\n<b>Stages:</b> ${planText(t)}\n\n` +
       `<b>1. Groups</b>\n<blockquote>/format groups 2 qualify 6 — Group A and B, top 6 of each group go on\n/format A 1 2 3 4 5 6 — put these team numbers in Group A\n/format B 7 8 9 10 11 12 — Group B\n/format league qualify 4 — no groups, one table</blockquote>\n` +
-      `<b>2. Next stages</b>\n<blockquote>/format super12 — Super 12, then Super 6, then Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format super6 — Super 6, then the playoffs\n/format ipl — straight to Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format semis — semi-finals and final\n/format plan super12 super6 playoff — build your own order\n/format plan off — clear the stages</blockquote>\n` +
+      `<b>2. Next stages</b>\n<blockquote>/format super11 — Super 11 (all 11 teams, 44 matches, made with /super11), then Super 7 (top 7), then the IPL playoffs\n/format super12 — Super 12, then Super 6, then Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format super6 — Super 6, then the playoffs\n/format ipl — straight to Qualifier 1 / Eliminator / Qualifier 2 / Final\n/format semis — semi-finals and final\n/format plan super12 super6 playoff — build your own order\n/format plan off — clear the stages</blockquote>\n` +
       `<b>3. Run it</b>\n<blockquote>/nextstage — when the current stage is finished, the bot creates the next matches from the points table\n/points super12 — table of a stage (also super6, A, B)</blockquote>`, trep(ctx));
   }
   if (/^[a-h]$/.test(a[0]) && a.length >= 2) return placeGroup(ctx, t, a[0].toUpperCase(), a.slice(1));
@@ -19023,6 +19036,54 @@ async function addStageFixture(t, a, b, stage) {
   await q(`INSERT INTO tour_fixtures (tid, no, round, t1, t2, grp, stage) VALUES ($1,$2,0,$3,$4,NULL,$5)`, [t.id, no, a, b, stage]);
   return no;
 }
+
+// ── Super 11: 7 teams of group A + 4 teams of group B, 44 matches in 9 rounds, every team plays 8 matches ──
+// Round table by position (A1..A7, B1..B4). Every team plays 8 of the 9 rounds and the 4 B teams play in the first and the last round,
+// so both groups finish together. A1 vs B1 means the 1st team you list for A against the 1st team you list for B.
+const S11_ROUNDS = [[['A5','A6'],['A7','B4'],['A1','B3'],['B1','B2'],['A3','A4']],[['A2','B2'],['A6','A1'],['A3','B4'],['A5','B3'],['A4','B1']],[['A1','A3'],['A7','B3'],['A2','B1'],['A4','A6']],[['A1','B4'],['A6','B2'],['A7','A2'],['A4','B3'],['A5','B1']],[['A3','B3'],['A2','A4'],['A5','B2'],['A6','B4'],['A7','A1']],[['A2','B3'],['A3','B2'],['A5','A7'],['A6','B1'],['A4','B4']],[['A4','B2'],['A6','A7'],['A2','B4'],['A1','B1'],['A3','A5']],[['A7','B2'],['A4','A5'],['A1','A2'],['B3','B4'],['A3','B1']],[['A1','B2'],['A5','B4'],['A7','B1'],['A2','A3'],['A6','B3']]];
+bot.command(['super11', 's11'], async (ctx) => {
+  try {
+    const t = await hostTour(ctx); if (!t) return;
+    const body = cmdArgs(ctx).replace(/\s+/g, ' ').trim();
+    const usage = `<b>SUPER 11</b>\n11 teams: 7 from group A and 4 from group B. 44 matches, every team plays 8. The schedule is arranged so the B teams are never left waiting and both groups finish together.\n\n<blockquote>/super11 A 1 2 3 4 5 6 7 B 8 9 10 11 on 21 dec</blockquote>Use the team numbers from /teamlist (A = 7 numbers, B = 4 numbers). <code>on 21 dec</code> is the first match day: one round per day, 5 matches a day. Leave it out to add the matches without dates.\nThen /nextstage makes Super 7 (top 7), and after it the top 4 IPL playoffs.`;
+    if (!body) return ctx.reply(usage, trep(ctx));
+    const m = body.match(/^A\s+([\d\s,]+?)\s+B\s+([\d\s,]+?)(?:\s+on\s+(.+))?$/i);
+    if (!m) return ctx.reply(usage, trep(ctx));
+    const keys = (x) => x.split(/[\s,]+/).filter(Boolean);
+    const ka = keys(m[1]), kb = keys(m[2]);
+    if (ka.length !== 7 || kb.length !== 4) return ctx.reply(`Group A needs exactly 7 teams and group B exactly 4 teams. You sent ${ka.length} and ${kb.length}.`, trep(ctx));
+    const A = [], B = [];
+    for (const k of ka) { const x = await findTeam(t, k); if (!x) return ctx.reply(`Team "${escapeHtml(k)}" was not found. Check /teamlist.`, trep(ctx)); A.push(x); }
+    for (const k of kb) { const x = await findTeam(t, k); if (!x) return ctx.reply(`Team "${escapeHtml(k)}" was not found. Check /teamlist.`, trep(ctx)); B.push(x); }
+    const all = [...A, ...B];
+    if (new Set(all.map((x) => Number(x.telegram_id))).size !== 11) return ctx.reply('A team is listed twice. Please check the numbers.', trep(ctx));
+    const dq = all.find((x) => x.disq);
+    if (dq) return ctx.reply(`${escapeHtml(tm(dq))} is disqualified. Please use only active teams.`, trep(ctx));
+    const had = (await q(`SELECT COUNT(*)::int AS c FROM tour_fixtures WHERE tid=$1 AND stage='s11'`, [t.id])).rows[0].c;
+    if (had) return ctx.reply('Super 11 matches already exist. Use /schedule to see them, or /delmatch to remove them first.', trep(ctx));
+    let dateStart = null;
+    if (m[3]) { dateStart = parseFixDate(m[3].trim()); if (dateStart === null) return ctx.reply('I could not read the start date. Example: on 21 dec', trep(ctx)); }
+    const team = (code) => (code[0] === 'A' ? A : B)[Number(code.slice(1)) - 1];
+    const lines = [];
+    let first = 0, last = 0;
+    for (let r = 0; r < S11_ROUNDS.length; r++) {
+      const day = dateStart !== null ? fmtFixDate(dateStart + r * 86400000) : '';
+      lines.push(`\nRound ${r + 1}${day ? ' · ' + day : ''}`);
+      for (const [x, y] of S11_ROUNDS[r]) {
+        const tx = team(x), ty = team(y);
+        const no = await addStageFixture(t, Number(tx.telegram_id), Number(ty.telegram_id), 's11');
+        if (dateStart !== null) await q(`UPDATE tour_fixtures SET pdate=$3 WHERE tid=$1 AND no=$2`, [t.id, no, day]);
+        if (!first) first = no;
+        last = no;
+        lines.push(`#${no}  ${tm(tx)} vs ${tm(ty)}`);
+      }
+    }
+    const rest = String(t.plan || '').split(',').filter(Boolean).filter((x) => !['s11', 's12', 's6', 's7'].includes(x));
+    const newPlan = ['s11', 's7', ...(rest.length ? rest : ['playoff'])];
+    await q(`UPDATE tournaments SET plan=$2 WHERE id=$1`, [t.id, newPlan.join(',')]);
+    await sendLong(ctx.telegram, ctx.chat.id, `SUPER 11 CREATED: matches #${first} to #${last} (44 matches, 9 rounds)\nGroup A: ${A.map(tm).join(', ')}\nGroup B: ${B.map(tm).join(', ')}\n${lines.join('\n')}\n\nStages: ${planText({ plan: newPlan.join(',') })}\nWhen all 44 matches are done, send /nextstage: the top 7 of the Super 11 table play Super 7 (21 matches, everyone plays everyone once). Then /nextstage again: the top 4 of Super 7 play Qualifier 1, Eliminator, Qualifier 2 and the Final. Tables: /points super11 and /points super7`, {});
+  } catch (e) { console.error('super11:', e.message); ctx.reply('Could not create Super 11: ' + String(e.message).slice(0, 120)).catch(() => {}); }
+});
 bot.command(['nextstage', 'nextround', 'advance'], async (ctx) => {
   try {
     const t = await hostTour(ctx); if (!t) return;
@@ -19067,20 +19128,22 @@ bot.command(['nextstage', 'nextround', 'advance'], async (ctx) => {
       }
       return ctx.reply('Nothing new to create right now.', trep(ctx));
     }
-    const rank = { league: 0, s12: 1, s6: 2 };
-    const cur = ['s6', 's12', 'league'].find((s) => fx.some((f) => st(f) === s));
+    const rank = { league: 0, s12: 1, s11: 1, s6: 2, s7: 2 };
+    const cur = ['s7', 's6', 's12', 's11', 'league'].find((s) => fx.some((f) => st(f) === s));
     if (!cur) return ctx.reply('There are no matches yet. Add the group / league matches with /addmatch first.', trep(ctx));
     const pend = pendList(fx.filter((f) => st(f) === cur));
     if (pend) return ctx.reply(`Finish these matches first: ${pend}`, trep(ctx));
     const next = plan.find((p) => PLAN_RANK[p] > rank[cur]);
     if (!next) return ctx.reply('Your stage plan is complete. Add more matches with /addmatch.', trep(ctx));
+    if (next === 's11') return ctx.reply('Super 11 is created with /super11 A <7 team numbers> B <4 team numbers> on <start date>. Send /super11 for an example.', trep(ctx));
     const pool = cur === 'league' ? await leagueQualifiers(t) : await stageTable(t, cur);
     const made = [];
     const rr = async (teams, stage, title) => {
       for (let i = 0; i < teams.length; i++) for (let j = i + 1; j < teams.length; j++) made.push({ no: await addStageFixture(t, teams[i].id, teams[j].id, stage), a: teams[i].id, b: teams[j].id });
-      return say(title, [`<b>Teams:</b> ${teams.map((x, i) => `${i + 1}. ${escapeHtml(x.name)}`).join(', ')}`, `${made.length} matches created: #${made[0].no} to #${made[made.length - 1].no}. See /schedule.`, 'Win = 2 points, tie = 1 point. Check the table with /points ' + (stage === 's12' ? 'super12' : 'super6')]);
+      return say(title, [`<b>Teams:</b> ${teams.map((x, i) => `${i + 1}. ${escapeHtml(x.name)}`).join(', ')}`, `${made.length} matches created: #${made[0].no} to #${made[made.length - 1].no}. See /schedule.`, 'Win = 2 points, tie = 1 point. Check the table with /points ' + ({ s12: 'super12', s7: 'super7', s6: 'super6' }[stage] || 'super6')]);
     };
     if (next === 's12') { if (pool.length < 3) return ctx.reply('At least 3 teams are needed for Super 12. Check /format.', trep(ctx)); return rr(pool, 's12', `SUPER 12 · ${pool.length} teams`); }
+    if (next === 's7') { const top7 = pool.slice(0, 7); if (top7.length < 4) return ctx.reply('Not enough teams for Super 7.', trep(ctx)); return rr(top7, 's7', `SUPER 7 · top ${top7.length} teams`); }
     if (next === 's6') { const top = pool.slice(0, 6); if (top.length < 3) return ctx.reply('Not enough teams for Super 6.', trep(ctx)); return rr(top, 's6', `SUPER 6 · top ${top.length} teams`); }
     const top = pool.slice(0, 4);
     if (top.length < 4) return ctx.reply('At least 4 teams are needed for the playoffs.', trep(ctx));
@@ -20412,8 +20475,10 @@ async function tourPointsGroups(t) {
   const nm = (r) => posterName({ first_name: r.name }, 'Team');
   const groups = [];
   const mapRows = (tb) => tb.map((r) => ({ team: nm(r) + (r.dq ? ' (DQ)' : ''), p: r.p, w: r.w, l: r.l, t: r.t, nrr: r.nrr || 0, pts: r.pts }));
+  const ls = await latestStage(t);
+  if (ls) groups.push({ name: ls.name.toUpperCase(), rows: mapRows(await stageTable(t, ls.key)) });
   const gN = Number(t.grp_count || 0);
-  if (gN > 1) {
+  if (!ls && gN > 1) {
     for (let g = 0; g < gN; g++) { const lab = String.fromCharCode(65 + g); const tb = await stageTable(t, 'league', lab); if (tb.length) groups.push({ name: 'GROUP ' + lab, rows: mapRows(tb) }); }
   }
   if (!groups.length) groups.push({ name: 'LEAGUE TABLE', rows: mapRows(await pointsTable(t)) });
