@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r255-2026-12-19-super11-perday'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r256-2026-12-19-super11-teamlist'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -19061,7 +19061,10 @@ bot.command(['super11', 's11'], async (ctx) => {
     const all = [...A, ...B];
     if (new Set(all.map((x) => Number(x.telegram_id))).size !== 11) return ctx.reply('A team is listed twice. Please check the numbers.', trep(ctx));
     const dq = all.find((x) => x.disq);
-    if (dq) return ctx.reply(`${escapeHtml(tm(dq))} is disqualified. Please use only active teams.`, trep(ctx));
+    if (dq) {
+      const act = (await tourPlayers(t.id)).filter((r) => r.role === 'captain' && !r.disq).sort((a, b) => (a.team_no || 99) - (b.team_no || 99));
+      return ctx.reply(`${escapeHtml(tm(dq))} is disqualified. Please use only active teams.\n\n<b>Active teams (${act.length})</b>\n<blockquote>${act.map((r) => `${r.team_no}. ${escapeHtml(tm(r))}`).join('\n')}</blockquote>Use these numbers, 7 for group A and 4 for group B.`, trep(ctx));
+    }
     const had = (await q(`SELECT COUNT(*)::int AS c FROM tour_fixtures WHERE tid=$1 AND stage='s11'`, [t.id])).rows[0].c;
     if (had) return ctx.reply('Super 11 matches already exist. Use /schedule to see them, or /delmatch to remove them first.', trep(ctx));
     let dateStart = null;
