@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r253-2026-12-19-super7-points'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r255-2026-12-19-super11-perday'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -19044,8 +19044,11 @@ const S11_ROUNDS = [[['A5','A6'],['A7','B4'],['A1','B3'],['B1','B2'],['A3','A4']
 bot.command(['super11', 's11'], async (ctx) => {
   try {
     const t = await hostTour(ctx); if (!t) return;
-    const body = cmdArgs(ctx).replace(/\s+/g, ' ').trim();
-    const usage = `<b>SUPER 11</b>\n11 teams: 7 from group A and 4 from group B. 44 matches, every team plays 8. The schedule is arranged so the B teams are never left waiting and both groups finish together.\n\n<blockquote>/super11 A 1 2 3 4 5 6 7 B 8 9 10 11 on 21 dec</blockquote>Use the team numbers from /teamlist (A = 7 numbers, B = 4 numbers). <code>on 21 dec</code> is the first match day: one round per day, 5 matches a day. Leave it out to add the matches without dates.\nThen /nextstage makes Super 7 (top 7), and after it the top 4 IPL playoffs.`;
+    let body = cmdArgs(ctx).replace(/\s+/g, ' ').trim();
+    let perDay = 5;
+    const pdm = body.match(/\b(?:perday|per\s*day|daily)\s*(\d+)\b/i) || body.match(/\b(\d+)\s*(?:matches\s*)?(?:per\s*day|a\s*day)\b/i);
+    if (pdm) { perDay = Math.max(1, Math.min(5, Number(pdm[1]))); body = body.replace(pdm[0], ' ').replace(/\s+/g, ' ').trim(); }
+    const usage = `<b>SUPER 11</b>\n11 teams: 7 from group A and 4 from group B. 44 matches, every team plays 8. The schedule is arranged so the B teams are never left waiting and both groups finish together.\n\n<blockquote>/super11 A 1 2 3 4 5 6 7 B 8 9 10 11 on 21 dec perday 3</blockquote>Use the team numbers from /teamlist (A = 7 numbers, B = 4 numbers). <code>on 21 dec</code> is the first match day. Add <code>perday 3</code> for 3 matches a day (default 5, maximum 5); a team never plays twice on the same day. Leave the date out to add the matches without dates.\nThen /nextstage makes Super 7 (top 7), and after it the top 4 IPL playoffs.`;
     if (!body) return ctx.reply(usage, trep(ctx));
     const m = body.match(/^A\s+([\d\s,]+?)\s+B\s+([\d\s,]+?)(?:\s+on\s+(.+))?$/i);
     if (!m) return ctx.reply(usage, trep(ctx));
@@ -19064,12 +19067,24 @@ bot.command(['super11', 's11'], async (ctx) => {
     let dateStart = null;
     if (m[3]) { dateStart = parseFixDate(m[3].trim()); if (dateStart === null) return ctx.reply('I could not read the start date. Example: on 21 dec', trep(ctx)); }
     const team = (code) => (code[0] === 'A' ? A : B)[Number(code.slice(1)) - 1];
+    // keep the round order, but pack the matches into days of `perDay`; a team never plays twice on one day
+    const flat = [];
+    S11_ROUNDS.forEach((rd, r) => rd.forEach(([x, y]) => flat.push({ x, y, r })));
+    const days = [];
+    for (const mt of flat) {
+      let d = 0;
+      for (;; d++) {
+        if (!days[d]) days[d] = { list: [], used: new Set() };
+        if (days[d].list.length < perDay && !days[d].used.has(mt.x) && !days[d].used.has(mt.y)) break;
+      }
+      days[d].list.push(mt); days[d].used.add(mt.x); days[d].used.add(mt.y);
+    }
     const lines = [];
     let first = 0, last = 0;
-    for (let r = 0; r < S11_ROUNDS.length; r++) {
-      const day = dateStart !== null ? fmtFixDate(dateStart + r * 86400000) : '';
-      lines.push(`\nRound ${r + 1}${day ? ' · ' + day : ''}`);
-      for (const [x, y] of S11_ROUNDS[r]) {
+    for (let d = 0; d < days.length; d++) {
+      const day = dateStart !== null ? fmtFixDate(dateStart + d * 86400000) : '';
+      lines.push(`\nDay ${d + 1}${day ? ' · ' + day : ''}`);
+      for (const { x, y } of days[d].list) {
         const tx = team(x), ty = team(y);
         const no = await addStageFixture(t, Number(tx.telegram_id), Number(ty.telegram_id), 's11');
         if (dateStart !== null) await q(`UPDATE tour_fixtures SET pdate=$3 WHERE tid=$1 AND no=$2`, [t.id, no, day]);
@@ -19081,7 +19096,7 @@ bot.command(['super11', 's11'], async (ctx) => {
     const rest = String(t.plan || '').split(',').filter(Boolean).filter((x) => !['s11', 's12', 's6', 's7'].includes(x));
     const newPlan = ['s11', 's7', ...(rest.length ? rest : ['playoff'])];
     await q(`UPDATE tournaments SET plan=$2 WHERE id=$1`, [t.id, newPlan.join(',')]);
-    await sendLong(ctx.telegram, ctx.chat.id, `SUPER 11 CREATED: matches #${first} to #${last} (44 matches, 9 rounds)\nGroup A: ${A.map(tm).join(', ')}\nGroup B: ${B.map(tm).join(', ')}\n${lines.join('\n')}\n\nStages: ${planText({ plan: newPlan.join(',') })}\nWhen all 44 matches are done, send /nextstage: the top 7 of the Super 11 table play Super 7 (21 matches, everyone plays everyone once). Then /nextstage again: the top 4 of Super 7 play Qualifier 1, Eliminator, Qualifier 2 and the Final. Tables: /points super11 and /points super7`, {});
+    await sendLong(ctx.telegram, ctx.chat.id, `SUPER 11 CREATED: matches #${first} to #${last} (44 matches, ${days.length} days, ${perDay} a day)\nGroup A: ${A.map(tm).join(', ')}\nGroup B: ${B.map(tm).join(', ')}\n${lines.join('\n')}\n\nStages: ${planText({ plan: newPlan.join(',') })}\nWhen all 44 matches are done, send /nextstage: the top 7 of the Super 11 table play Super 7 (21 matches, everyone plays everyone once). Then /nextstage again: the top 4 of Super 7 play Qualifier 1, Eliminator, Qualifier 2 and the Final. Tables: /points super11 and /points super7`, {});
   } catch (e) { console.error('super11:', e.message); ctx.reply('Could not create Super 11: ' + String(e.message).slice(0, 120)).catch(() => {}); }
 });
 bot.command(['nextstage', 'nextround', 'advance'], async (ctx) => {
@@ -20499,7 +20514,8 @@ async function boardImages(t, d) {
   if (d.orange.length) out.orange = await renderBoard({ kind: 'orange', tour: t.name, after: d.done, heads: ['M', 'HS', 'SR', 'BALLS', 'RUNS'], rows: d.orange.map((x) => one(x, [x.m, x.hs, x.sr.toFixed(1), x.balls || 0, x.runs])) });
   if (d.purple.length) out.purple = await renderBoard({ kind: 'purple', tour: t.name, after: d.done, heads: ['M', 'BEST', 'ECON', 'OVERS', 'WKTS'], rows: d.purple.map((x) => one(x, [x.m, `${x.bw}/${x.br}`, x.econ.toFixed(2), `${Math.floor((x.bb || 0) / 6)}.${(x.bb || 0) % 6}`, x.wkts])) });
   if (d.mvp.length) out.mvp = await renderBoard({ kind: 'mvp', tour: t.name, after: d.done, heads: ['RUNS', 'WKTS', 'POM', 'PTS'], rows: d.mvp.map((x) => one(x, [x.runs, x.wkts, x.pom, x.mvp])) });
-  out.points = await renderPointsPoster(t.name, await tourPointsGroups(t), Number(t.qualify || 0) || 0);
+  const lsq = await latestStage(t);
+  out.points = await renderPointsPoster(t.name, await tourPointsGroups(t), lsq ? ({ s11: 7, s7: 4, s6: 4, s12: 6 }[lsq.key] || 4) : (Number(t.qualify || 0) || 0));
   return out;
 }
 async function sendTourBoards(telegram, chatIds, t) {
