@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r256-2026-12-19-super11-teamlist'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r257-2026-12-19-delmatch-range'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -17576,8 +17576,16 @@ bot.command(['delmatch', 'removematch'], async (ctx) => {
   if (!isGroup(ctx)) return;
   const t = await activeTour(ctx.chat.id);
   if (!t || t.status !== 'ready' || !(await canManageTour(ctx, t))) return;
+  const rng = cmdArgs(ctx).trim().match(/^#?(\d+)\s*(?:-|to|till|tak)\s*#?(\d+)$/i);
+  if (rng) {
+    // /delmatch 1-70: removes every league match in that range that has not been played yet (played, running and Super 11 matches stay)
+    const lo = Math.min(+rng[1], +rng[2]), hi = Math.max(+rng[1], +rng[2]);
+    const del = await q(`DELETE FROM tour_fixtures WHERE tid=$1 AND no BETWEEN $2 AND $3 AND status IN ('pending','postponed') AND match_id IS NULL AND COALESCE(stage,'league')='league' RETURNING no`, [t.id, lo, hi]);
+    const nos = del.rows.map((r) => r.no).sort((a, b) => a - b);
+    return ctx.reply(nos.length ? `🗑 <b>${nos.length} unplayed league matches removed</b> (#${lo} to #${hi})\n<blockquote>${nos.map((n) => '#' + n).join(', ')}</blockquote>Played matches and the Super 11 matches were not touched.` : `No unplayed league match found between #${lo} and #${hi}.`, trep(ctx));
+  }
   const no = parseInt(cmdArgs(ctx), 10);
-  if (!no) return ctx.reply('Usage: /delmatch &lt;match number&gt;', trep(ctx));
+  if (!no) return ctx.reply('Usage: /delmatch &lt;match number&gt;\nOr a range: /delmatch 1-70 (removes every unplayed league match from #1 to #70)', trep(ctx));
   const d = await q(`DELETE FROM tour_fixtures WHERE tid=$1 AND no=$2 AND status IN ('pending','postponed') RETURNING 1`, [t.id, no]);
   return ctx.reply(d.rows.length ? `Match #${no} is removed from the schedule.` : 'That match does not exist or is already played.', trep(ctx));
 });
