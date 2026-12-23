@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r257-2026-12-19-delmatch-range'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r258-2026-12-23-addwkts'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -17252,7 +17252,7 @@ bot.command(['auchelp', 'auctionhelp', 'auchelp_cmds'], (ctx) => ctx.reply(
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 bot.command(['tourhelp', 'tournamenthelp'], (ctx) => ctx.reply(
-  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/addruns &lt;match no&gt; &lt;runs&gt; [balls] — add runs to a player stats (reply to the player, host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
+  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/addruns &lt;match no&gt; &lt;runs&gt; [balls] — add runs to a player stats (reply to the player, host)\n/addwkts &lt;match no&gt; &lt;wickets&gt; [runs conceded] [balls] — add wickets to a player stats (reply to the player, host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 // ── schedule, results, points ──
@@ -18540,6 +18540,28 @@ bot.command(['addruns', 'addrun'], async (ctx) => {
     return ctx.reply(`✅ <b>Runs added</b>\n<blockquote>Match #${no}: +${runs} runs${balls ? ` (${balls} balls)` : ''}</blockquote>${done}. Tournament stats (orange cap, MVP, highest score) now include it. The match scoreboard and the team score are not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
   } catch (e) { console.error('addruns:', e.message); return ctx.reply('Could not add the runs: ' + e.message.slice(0, 120)); }
 });
+// /addwkts <match no> <wickets> [runs conceded] [balls] (reply to the player, or @username / id): host adds wickets to a player's stats
+bot.command(['addwkts', 'addwkt', 'addwickets', 'addwicket'], async (ctx) => {
+  try {
+    const tg = await tourTarget(ctx);
+    if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
+    const { t } = tg;
+    if (!isTourMgr(t, ctx.from.id)) return ctx.reply('Only the host or a manager can add wickets.', trep(ctx));
+    const usage = 'Usage: reply to the player (or send @username / id) with\n/addwkts <match no> <wickets> [runs conceded] [balls]\nExample: /addwkts 12 2 18 12\nThis adds 2 wickets (18 runs, 12 balls = 2 overs) to the player\'s stats in match #12. The team score is not changed.';
+    const who = await resolveOwnerTarget(ctx);
+    if (!who) return ctx.reply(usage, trep(ctx));
+    const nums = (String(who.rest || '').match(/\d+/g) || []).map(Number);
+    if (nums.length < 2 || !nums[0] || !nums[1] || nums[1] > 10 || (nums[2] || 0) > 300 || (nums[3] || 0) > 24) return ctx.reply(usage, trep(ctx));
+    const [no, wk, conceded = 0, bb = 0] = nums;
+    const f = (await q(`SELECT * FROM tour_fixtures WHERE tid=$1 AND no=$2`, [t.id, no])).rows[0];
+    if (!f || !f.match_id) return ctx.reply(`Match #${no} has no saved match yet. Play it first, then add the wickets.`, trep(ctx));
+    const tgid = Number(who.id);
+    await ensureAdjTable();
+    await q(`INSERT INTO stat_adj (match_id, telegram_id, wkts, conceded, bowl_balls, note) VALUES ($1,$2,$3,$4,$5,'host: /addwkts')`, [String(f.match_id), tgid, wk, conceded, bb]);
+    logEv(f.match_id, 'added', `WICKETS ADDED by the host: ${wk} wkts (${conceded} runs${bb ? ', ' + bb + ' balls' : ''}) to player ${tgid} (stats only).`);
+    return ctx.reply(`✅ <b>Wickets added</b>\n<blockquote>Match #${no}: +${wk} wkts${conceded ? ` for ${conceded} runs` : ''}</blockquote>Tournament stats (purple cap, MVP, best bowling) now include it. The match scoreboard and the team score are not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
+  } catch (e) { console.error('addwkts:', e.message); return ctx.reply('Could not add the wickets: ' + e.message.slice(0, 120)); }
+});
 // /unwin <match no>: undo a free win given by mistake (the fixture goes back to pending)
 bot.command(['unwin', 'undowin', 'removewin'], async (ctx) => {
   const tg = await tourTarget(ctx);
@@ -18687,6 +18709,7 @@ async function tourStats(t) {
       const x = get(a.telegram_id);
       x.runs = Math.max(0, x.runs + Number(a.runs)); x.fours = Math.max(0, x.fours + Number(a.fours)); x.sixes = Math.max(0, x.sixes + Number(a.sixes)); x.wkts = Math.max(0, x.wkts + Number(a.wkts));
       if (Number(a.runs) > 0) x.hs = Math.max(x.hs, Number(a.runs));
+      if (Number(a.wkts) < 0 && x.bw === -Number(a.wkts)) { x.bw = 0; x.br = 0; }
       if (Number(a.wkts) > 0 && (Number(a.wkts) > x.bw || (Number(a.wkts) === x.bw && Number(a.conceded) < x.br))) { x.bw = Number(a.wkts); x.br = Number(a.conceded); }
     }
   } catch (e) { console.error('stat_adj:', e.message); }
