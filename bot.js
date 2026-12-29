@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r258-2026-12-23-addwkts'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r259-2026-12-29-deadchat-stop'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -7257,7 +7257,18 @@ async function ensureTurnClock(matchId) {
     if (cur && cur.key === st.key) return; // same turn, keep the running clock
     clearTurnClock(matchId);
     const timer = setTimeout(
-      () => onTurnTimeout(matchId, st.key).catch((e) => console.error('turn timeout error:', e)),
+      () => onTurnTimeout(matchId, st.key).catch(async (e) => {
+        console.error('turn timeout error:', e.message || e);
+        // the group is gone (deleted, bot removed): stop the match, otherwise the penalty is applied again and again and the bot hangs
+        if (/bad request: chat|chat not found|kicked|not a member|deactivated|have no rights|forbidden/i.test(String(e.description || e.message || ''))) {
+          try {
+            clearTurnClock(matchId);
+            const mm = (await q(`SELECT * FROM matches WHERE id=$1`, [matchId])).rows[0];
+            if (mm) { clearWarns(mm.id); stopIdleWatch(mm.id); await q(`UPDATE matches SET status='cancelled' WHERE id=$1`, [mm.id]); }
+            console.error('match', matchId, 'stopped: its group chat is not reachable');
+          } catch (_) {}
+        }
+      }),
       TURN_SECONDS * 1000
     );
     // English warnings at 30s / 15s / 10s / 5s remaining
