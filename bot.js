@@ -43,7 +43,7 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r259-2026-12-29-deadchat-stop'; // shown by /testcard and in the logs so you can see which file is deployed
+const BOT_VERSION = 'r260-2026-12-30-importstats'; // shown by /testcard and in the logs so you can see which file is deployed
 const bot = new Telegraf(BOT_TOKEN);
 const KNOWN_CMDS = new Set();
 {
@@ -17263,7 +17263,7 @@ bot.command(['auchelp', 'auctionhelp', 'auchelp_cmds'], (ctx) => ctx.reply(
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 bot.command(['tourhelp', 'tournamenthelp'], (ctx) => ctx.reply(
-  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/addruns &lt;match no&gt; &lt;runs&gt; [balls] — add runs to a player stats (reply to the player, host)\n/addwkts &lt;match no&gt; &lt;wickets&gt; [runs conceded] [balls] — add wickets to a player stats (reply to the player, host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
+  '<b>TOURNAMENT COMMANDS</b>\n<blockquote>/tournament — start or continue the setup\n/cap, /vc, /sq, /teamdp — manual tournament teams (host). From any group add the tournament ID first, for example /cap T12 Delhi 123456\n/tmatch [tournament name or ID like T12] [match no] — start a scheduled match in any group (with the ID, anyone can host it): pick the playing XI, then the toss (captain, VC or host)\n/tstats — pick a tournament, then flip through runs, wickets, highest score, best bowling, 4s, 6s, MVP\n/fixer — add many matches at once (Team vs Team on each line, or /fixer all)\n/win &lt;team&gt; [match no] — free win, also during a live match (host)\n/unwin &lt;match no&gt; — undo a free win given by mistake (host)\n/addruns &lt;match no&gt; &lt;runs&gt; [balls] — add runs to a player stats (reply to the player, host)\n/addwkts &lt;match no&gt; &lt;wickets&gt; [runs conceded] [balls] — add wickets to a player stats (reply to the player, host)\n/importstats &lt;match no&gt; — reply to a match data .txt file to add all its player figures (host)\n/noresult &lt;match no&gt; — no result, 1 point to each team (host)\n/postpone [match no] [date] — postpone a match; send it inside the live match group (host)\n/pdate &lt;match no&gt; &lt;date&gt; — set the new date (host)\n/register bat|bowl|ar — join as a player\n/registercap — join as a captain\n/teamlist — teams with numbers\n/purse — team purses\n\n<b>Host</b>\n/addcap_&lt;team&gt; @user — add or change a captain (new name = new team)\n/add_vc_&lt;team&gt; @user — vice captain (can bid)\n/rtm_&lt;team&gt; @player [price] — retention before the auction\n/tname &lt;team&gt; &lt;name&gt; — rename a team\n/setpurse [team] &lt;amt&gt; · /addpurse [team] +/-&lt;amt&gt;\n/tset size 6 purse 1000 base 50\n/abid — start the auction\n/bid &lt;amt&gt; — captains and vice captains\n/next — next player · /nextset — skip the set · /sold — sell now\n/addmatch · /delmatch · /schedule · /points\n/orange · /purple · /mvp · /finishtour · /endtour</blockquote>',
   { parse_mode: 'HTML', reply_to_message_id: ctx.message?.message_id, allow_sending_without_reply: true }));
 
 // ── schedule, results, points ──
@@ -18551,6 +18551,67 @@ bot.command(['addruns', 'addrun'], async (ctx) => {
     return ctx.reply(`✅ <b>Runs added</b>\n<blockquote>Match #${no}: +${runs} runs${balls ? ` (${balls} balls)` : ''}</blockquote>${done}. Tournament stats (orange cap, MVP, highest score) now include it. The match scoreboard and the team score are not changed.`, { parse_mode: 'HTML', ...trep(ctx) });
   } catch (e) { console.error('addruns:', e.message); return ctx.reply('Could not add the runs: ' + e.message.slice(0, 120)); }
 });
+// reads a CRIC MONSTER match data file (.txt) and returns per player stats { tg, name, runs, balls, fours, sixes, wkts, conceded, bb }
+function parseMatchFile(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const clean = (x) => String(x || '').replace(/[\u200B-\u200F\u2060\uFE0F]/g, '').replace(/\s*[\u2642\u2640]\s*$/u, '').replace(/\s+/g, ' ').trim();
+  const players = [];
+  const rows = new Map();
+  let sec = '', mode = '';
+  for (const ln of lines) {
+    if (/^── PLAYERS/.test(ln)) { sec = 'players'; continue; }
+    if (/^── INNINGS/.test(ln)) { sec = 'inn'; mode = ''; continue; }
+    if (/^── MATCH EVENTS/.test(ln)) { sec = 'ev'; continue; }
+    if (sec === 'players') {
+      const m = /^\s+#\d+\s+(.*?)(?:\s+\(@[^)]*\))?\s+tg:(\d+)/.exec(ln);
+      if (m) players.push({ tg: Number(m[2]), key: clean(m[1]) });
+      continue;
+    }
+    if (sec !== 'inn') continue;
+    if (/^\s{2}Batting:\s*$/.test(ln)) { mode = 'bat'; continue; }
+    if (/^\s{2}Bowling:\s*$/.test(ln)) { mode = 'bowl'; continue; }
+    if (/^\s{2}Ball-by-ball/.test(ln)) { mode = ''; continue; }
+    const find = (nm) => { const k = clean(nm); return players.find((p) => p.key === k) || players.find((p) => p.key.replace(/\s/g, '') === k.replace(/\s/g, '')); };
+    if (mode === 'bat') {
+      const m = /^\s{4}(.+?)\s{2}(\d+)\((\d+)\)\s+4s:(\d+)\s+6s:(\d+)/.exec(ln);
+      if (!m) continue;
+      const p = find(m[1]); if (!p) continue;
+      const r = rows.get(p.tg) || { tg: p.tg, name: p.key, runs: 0, balls: 0, fours: 0, sixes: 0, wkts: 0, conceded: 0, bb: 0 };
+      r.runs += +m[2]; r.balls += +m[3]; r.fours += +m[4]; r.sixes += +m[5]; rows.set(p.tg, r);
+    } else if (mode === 'bowl') {
+      const m = /^\s{4}(.+?)\s{2}(\d+)\/(\d+)\s+\((\d+)\.(\d)\)/.exec(ln);
+      if (!m) continue;
+      const p = find(m[1]); if (!p) continue;
+      const r = rows.get(p.tg) || { tg: p.tg, name: p.key, runs: 0, balls: 0, fours: 0, sixes: 0, wkts: 0, conceded: 0, bb: 0 };
+      r.wkts += +m[2]; r.conceded += +m[3]; r.bb += +m[4] * 6 + +m[5]; rows.set(p.tg, r);
+    }
+  }
+  return [...rows.values()];
+}
+// /importstats <match no> (reply to the CRIC MONSTER match data .txt file): adds every player's runs and wickets from that file to the tournament stats
+bot.command(['importstats', 'importmatch'], async (ctx) => {
+  try {
+    const tg = await tourTarget(ctx);
+    if (!tg) return ctx.reply(NO_TOUR, trep(ctx));
+    const { t } = tg;
+    if (!isTourMgr(t, ctx.from.id)) return ctx.reply('Only the host or a manager can import stats.', trep(ctx));
+    const usage = 'Usage: reply to the match data file (.txt that the bot sent) with\n/importstats <match no>\nExample: /importstats 100\nAll batting and bowling figures in the file are added to the tournament stats (orange cap, purple cap, MVP). Run it again to replace the earlier import.';
+    const doc = ctx.message?.reply_to_message?.document;
+    const no = parseInt(String(cmdArgs(ctx)).replace('#', '').trim(), 10);
+    if (!doc || !no) return ctx.reply(usage, trep(ctx));
+    if ((doc.file_size || 0) > 2e6) return ctx.reply('That file is too big.', trep(ctx));
+    const link = await ctx.telegram.getFileLink(doc.file_id);
+    const txt = await (await fetch(String(link))).text();
+    const rows = parseMatchFile(txt);
+    if (!rows.length) return ctx.reply('Could not read any player figures from this file.', trep(ctx));
+    await ensureAdjTable();
+    const mid = `imp:${t.id}:${no}`;
+    await q(`DELETE FROM stat_adj WHERE match_id=$1`, [mid]);
+    for (const r of rows) await q(`INSERT INTO stat_adj (match_id, telegram_id, runs, balls, fours, sixes, wkts, conceded, bowl_balls, note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'host: /importstats')`, [mid, r.tg, r.runs, r.balls, r.fours, r.sixes, r.wkts, r.conceded, r.bb]);
+    const tr = rows.reduce((a, r) => a + r.runs, 0), tw = rows.reduce((a, r) => a + r.wkts, 0);
+    return ctx.reply(`✅ <b>Stats imported · match #${no}</b>\n<blockquote>${rows.length} players · ${tr} runs · ${tw} wickets</blockquote>They now count in the orange cap, purple cap, highest score and MVP.`, { parse_mode: 'HTML', ...trep(ctx) });
+  } catch (e) { console.error('importstats:', e.message); return ctx.reply('Could not import: ' + e.message.slice(0, 120)); }
+});
 // /addwkts <match no> <wickets> [runs conceded] [balls] (reply to the player, or @username / id): host adds wickets to a player's stats
 bot.command(['addwkts', 'addwkt', 'addwickets', 'addwicket'], async (ctx) => {
   try {
@@ -18715,7 +18776,7 @@ async function tourStats(t) {
   // manual runs (/addruns) and Impact swaps: stat corrections that live outside the scoreboard
   try {
     await ensureAdjTable();
-    const adj = (await q(`SELECT telegram_id, runs, fours, sixes, wkts, conceded FROM stat_adj WHERE match_id = ANY($1::text[]) AND telegram_id>0`, [ids])).rows;
+    const adj = (await q(`SELECT telegram_id, runs, fours, sixes, wkts, conceded FROM stat_adj WHERE (match_id = ANY($1::text[]) OR match_id LIKE $2) AND telegram_id>0`, [ids, `imp:${t.id}:%`])).rows;
     for (const a of adj) {
       const x = get(a.telegram_id);
       x.runs = Math.max(0, x.runs + Number(a.runs)); x.fours = Math.max(0, x.fours + Number(a.fours)); x.sixes = Math.max(0, x.sixes + Number(a.sixes)); x.wkts = Math.max(0, x.wkts + Number(a.wkts));
