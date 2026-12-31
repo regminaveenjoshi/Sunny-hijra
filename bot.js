@@ -43,8 +43,11 @@ pool.on('error', (e) => console.error('pg pool error:', e.message));
 // keep the bot alive: a stray error is logged, it must never stop running games (pm2 restarts it anyway if the process dies)
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
-const BOT_VERSION = 'r260-2026-12-30-importstats'; // shown by /testcard and in the logs so you can see which file is deployed
-const bot = new Telegraf(BOT_TOKEN);
+const BOT_VERSION = 'r261-2026-12-31-net-keepalive'; // shown by /testcard and in the logs so you can see which file is deployed
+// flaky DNS on the VPS (EAI_AGAIN): reuse connections to Telegram so there are far fewer lookups, and prefer IPv4
+try { require('dns').setDefaultResultOrder('ipv4first'); } catch (_) {}
+const tgAgent = new (require('https').Agent)({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 64, family: 4 });
+const bot = new Telegraf(BOT_TOKEN, { telegram: { agent: tgAgent } });
 const KNOWN_CMDS = new Set();
 {
   const _cmd = bot.command.bind(bot);
